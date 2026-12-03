@@ -1,9 +1,13 @@
 /**
- * アプリケーションエントリーポイント：画面遷移・状態管理・PCキーボードショートカット制御（Phase 1）
+ * アプリケーションエントリーポイント：画面遷移・状態管理・PCキーボードショートカット制御（Phase 2）
  */
 
 import {
+  SPECIAL_TRAININGS,
   createQuizSession,
+  filterQuestions,
+  getReviewQuestions,
+  getSpecialTrainingQuestions,
   gradeQuestion,
   isAnswerReady,
   summarizeSession,
@@ -12,6 +16,7 @@ import {
   renderHomeView,
   renderQuizView,
   renderResultView,
+  renderSetupView,
   renderStatusView,
 } from "./uiRenderer.js";
 import {
@@ -20,33 +25,65 @@ import {
   playCorrect,
   playTap,
   playWrong,
+  setSoundEnabled,
   toggleSound,
 } from "./sound.js";
+import {
+  calculateStudyStreak,
+  dismissStorageNotice,
+  getProgressMap,
+  getQuestionProgress,
+  getSettings,
+  getStats,
+  getStorageNotice,
+  initStorage,
+  recordQuestionAnswer,
+  saveQuestionMemo,
+  toggleQuestionBookmark,
+  updateAnswerConfidence,
+  updateSettings,
+} from "./storage.js";
 
 const DATA_URL = "./data/sample_questions.json";
+const ALL_QUESTION_TYPES = ["choice", "multi_blank", "true_false", "text_input", "multi_select"];
 
 const state = {
-  view: "status", // "status" | "home" | "quiz" | "result"
+  view: "status", // "status" | "home" | "setup" | "quiz" | "result"
   deckData: null,
   unitsMap: new Map(),
   session: null,
   lastSessionQuestions: [],
+  lastRetryTargetQuestions: [],
+  setup: {
+    unitIds: [],
+    types: [...ALL_QUESTION_TYPES],
+    trainingTags: [],
+    mastery: "all",
+    difficulty: "all",
+    limit: "all",
+    order: "random",
+    blankMode: "wordBank",
+  },
   quizUi: {
     userAnswer: null,
     hintOpen: false,
     blankInputMode: "wordBank", // "wordBank" | "keyboard"
     activeBlankIndex: 0,
     gradeResult: null,
+    confidence: "confident", // "confident" | "unsure"
+    prevStreak: 0,
   },
 };
 
 const dom = {
   viewStatus: document.getElementById("view-status"),
   viewHome: document.getElementById("view-home"),
+  viewSetup: document.getElementById("view-setup"),
   viewQuiz: document.getElementById("view-quiz"),
   viewResult: document.getElementById("view-result"),
   statusContainer: document.getElementById("status-container"),
   homeContainer: document.getElementById("home-container"),
+  setupContainer: document.getElementById("setup-container"),
   quizContainer: document.getElementById("quiz-container"),
   resultContainer: document.getElementById("result-container"),
   btnHeaderHome: document.getElementById("btn-header-home"),
@@ -59,6 +96,7 @@ function switchView(nextView) {
   state.view = nextView;
   dom.viewStatus.hidden = nextView !== "status";
   dom.viewHome.hidden = nextView !== "home";
+  dom.viewSetup.hidden = nextView !== "setup";
   dom.viewQuiz.hidden = nextView !== "quiz";
   dom.viewResult.hidden = nextView !== "result";
   window.scrollTo({ top: 0, behavior: "instant" });
@@ -71,7 +109,51 @@ function updateSoundButtonUi() {
   dom.soundLabel.textContent = enabled ? "音 ON" : "音 OFF";
 }
 
-function initQuestionUiState(question) {
+function resetSetupState() {
+  const units = state.deckData?.units || [];
+  const settings = getSettings();
+  state.setup = {
+    unitIds: units.map((u) => u.id),
+    types: [...ALL_QUESTION_TYPES],
+    trainingTags: [],
+    mastery: "all",
+    difficulty: "all",
+    limit: "all",
+    order: "random",
+    blankMode: settings.blankMode === "keyboard" ? "keyboard" : "wordBank",
+  };
+}
+
+function getSetupMatchedQuestions({ applyLimitAndOrder = false } = {}) {
+  const questions = state.deckData?.questions || [];
+  const criteria = applyLimitAndOrder
+    ? state.setup
+    : { ...state.setup, order: "sequential", limit: "all" };
+  return filterQuestions(questions, getProgressMap(), criteria);
+}
+
+function renderSetup() {
+  if (!state.deckData) return;
+  const matched = getSetupMatchedQuestions({ applyLimitAndOrder: false });
+  renderSetupView(dom.setupContainer, {
+    deckData: state.deckData,
+    setupState: state.setup,
+    matchedCount: matched.length,
+  });
+}
+
+function openSetupView() {
+  if (!state.deckData) return;
+  if (state.setup.unitIds.length === 0 && (state.deckData.units || []).length > 0) {
+    resetSetupState();
+  } else {
+    state.setup.blankMode = getSettings().blankMode === "keyboard" ? "keyboard" : "wordBank";
+  }
+  renderSetup();
+  switchView("setup");
+}
+
+function initQuestionUiState(question, preferredBlankMode = null) {
   let initialAnswer = null;
   let activeBlankIndex = 0;
 
@@ -85,15 +167,17 @@ function initQuestionUiState(question) {
     initialAnswer = "";
   }
 
+  const savedBlankMode = preferredBlankMode || getSettings().blankMode || "wordBank";
+  const hasWordBank = Array.isArray(question.wordBank) && question.wordBank.length > 0;
+
   state.quizUi = {
     userAnswer: initialAnswer,
     hintOpen: false,
-    blankInputMode:
-      Array.isArray(question.wordBank) && question.wordBank.length > 0
-        ? state.quizUi.blankInputMode || "wordBank"
-        : "keyboard",
+    blankInputMode: hasWordBank ? savedBlankMode : "keyboard",
     activeBlankIndex,
     gradeResult: null,
+    confidence: "confident",
+    prevStreak: 0,
   };
 }
 
@@ -107,11 +191,14 @@ function renderCurrentQuiz({ focusInput = false } = {}) {
   if (!question) return;
 
   const canSubmit = isAnswerReady(question, state.quizUi.userAnswer);
+  const questionProgress = getQuestionProgress(question.id);
+
   renderQuizView(dom.quizContainer, {
     session: state.session,
     unitsMap: state.unitsMap,
     quizUiState: state.quizUi,
     canSubmit,
+    questionProgress,
   });
 
   if (focusInput && !state.quizUi.gradeResult) {
@@ -145,11 +232,11 @@ function syncInlineBlankSlotPreview(blankIndex) {
   slotEl.classList.toggle("is-filled", currentVal.length > 0);
 }
 
-function startQuizWithQuestions(questions, { shuffle = false } = {}) {
+function startQuizWithQuestions(questions, { shuffle = false, blankMode = null } = {}) {
   if (!Array.isArray(questions) || questions.length === 0) return;
   state.lastSessionQuestions = [...questions];
   state.session = createQuizSession(questions, { shuffle });
-  initQuestionUiState(state.session.questions[0]);
+  initQuestionUiState(state.session.questions[0], blankMode);
   switchView("quiz");
   renderCurrentQuiz({ focusInput: true });
 }
@@ -160,10 +247,21 @@ function submitAnswer({ skipped = false } = {}) {
   if (!skipped && !isAnswerReady(question, state.quizUi.userAnswer)) return;
 
   const result = gradeQuestion(question, state.quizUi.userAnswer, { skipped });
+  const initialConfidence = result.isCorrect ? "confident" : "unsure";
+
+  const { prevStreak } = recordQuestionAnswer(question.id, {
+    isCorrect: result.isCorrect,
+    confidence: initialConfidence,
+  });
+
   state.quizUi.gradeResult = result;
+  state.quizUi.confidence = initialConfidence;
+  state.quizUi.prevStreak = prevStreak;
+
   state.session.records.push({
     question,
     result,
+    confidence: initialConfidence,
   });
 
   if (result.isCorrect) {
@@ -179,6 +277,34 @@ function submitAnswer({ skipped = false } = {}) {
   });
 }
 
+function setCurrentConfidence(nextConfidence) {
+  const question = getCurrentQuestion();
+  if (!question || !state.quizUi.gradeResult || !state.quizUi.gradeResult.isCorrect) return;
+  const normalized = nextConfidence === "unsure" ? "unsure" : "confident";
+  if (state.quizUi.confidence === normalized) return;
+
+  state.quizUi.confidence = normalized;
+  updateAnswerConfidence(question.id, normalized, {
+    prevStreak: state.quizUi.prevStreak,
+  });
+
+  const lastRecord = state.session?.records[state.session.records.length - 1];
+  if (lastRecord && lastRecord.question.id === question.id) {
+    lastRecord.confidence = normalized;
+  }
+
+  playTap();
+  renderCurrentQuiz();
+}
+
+function handleToggleBookmark() {
+  const question = getCurrentQuestion();
+  if (!question) return;
+  toggleQuestionBookmark(question.id);
+  playTap();
+  renderCurrentQuiz();
+}
+
 function advanceToNext() {
   if (!state.session || !state.quizUi.gradeResult) return;
 
@@ -187,7 +313,8 @@ function advanceToNext() {
     state.session.finishedAt = Date.now();
     playComplete();
     const summary = summarizeSession(state.session);
-    renderResultView(dom.resultContainer, summary);
+    state.lastRetryTargetQuestions = summary.retryTargetQuestions || [];
+    renderResultView(dom.resultContainer, summary, getProgressMap());
     switchView("result");
     return;
   }
@@ -200,7 +327,21 @@ function advanceToNext() {
 
 function goHome() {
   if (!state.deckData) return;
-  renderHomeView(dom.homeContainer, state.deckData);
+  const questions = state.deckData.questions || [];
+  const stats = getStats();
+  const trainingCounts = {};
+  for (const training of SPECIAL_TRAININGS) {
+    trainingCounts[training.id] = getSpecialTrainingQuestions(questions, training.id).length;
+  }
+
+  renderHomeView(dom.homeContainer, {
+    deckData: state.deckData,
+    progressMap: getProgressMap(),
+    stats,
+    studyStreak: calculateStudyStreak(stats.studyDates),
+    storageNotice: getStorageNotice(),
+    trainingCounts,
+  });
   switchView("home");
 }
 
@@ -247,6 +388,7 @@ async function loadQuestionData() {
 
     state.deckData = data;
     state.unitsMap = new Map((data.units || []).map((u) => [u.id, u]));
+    resetSetupState();
     goHome();
   } catch (err) {
     const detail = err instanceof Error ? err.message : "不明なエラー";
@@ -269,6 +411,37 @@ document.addEventListener("click", (e) => {
       loadQuestionData();
       break;
 
+    case "dismiss-storage-notice":
+      dismissStorageNotice();
+      playTap();
+      goHome();
+      break;
+
+    case "start-review": {
+      const reviewList = getReviewQuestions(state.deckData?.questions || [], getProgressMap());
+      if (reviewList.length === 0) {
+        goHome();
+        return;
+      }
+      playTap();
+      startQuizWithQuestions(reviewList, { shuffle: false });
+      break;
+    }
+
+    case "open-setup":
+      playTap();
+      openSetupView();
+      break;
+
+    case "start-training": {
+      const trainingId = actionEl.dataset.trainingId;
+      const targets = getSpecialTrainingQuestions(state.deckData?.questions || [], trainingId);
+      if (targets.length === 0) return;
+      playTap();
+      startQuizWithQuestions(targets, { shuffle: true });
+      break;
+    }
+
     case "start-all":
       playTap();
       startQuizWithQuestions(state.deckData?.questions || [], { shuffle: false });
@@ -287,15 +460,103 @@ document.addEventListener("click", (e) => {
       break;
     }
 
+    case "setup-select-units": {
+      const scope = actionEl.dataset.scope;
+      const units = state.deckData?.units || [];
+      if (scope === "all") {
+        state.setup.unitIds = units.map((u) => u.id);
+      } else if (scope === "none") {
+        state.setup.unitIds = [];
+      } else if (scope === "ch3") {
+        state.setup.unitIds = units.filter((u) => u.id.startsWith("ch3_")).map((u) => u.id);
+      } else if (scope === "ch4") {
+        state.setup.unitIds = units.filter((u) => u.id.startsWith("ch4_")).map((u) => u.id);
+      }
+      playTap();
+      renderSetup();
+      break;
+    }
+
+    case "setup-toggle-type": {
+      const typeKey = actionEl.dataset.type;
+      const prev = state.setup.types;
+      state.setup.types = prev.includes(typeKey)
+        ? prev.filter((t) => t !== typeKey)
+        : [...prev, typeKey];
+      playTap();
+      renderSetup();
+      break;
+    }
+
+    case "setup-toggle-training-tag": {
+      const tag = actionEl.dataset.tag;
+      const prev = state.setup.trainingTags;
+      state.setup.trainingTags = prev.includes(tag)
+        ? prev.filter((t) => t !== tag)
+        : [...prev, tag];
+      playTap();
+      renderSetup();
+      break;
+    }
+
+    case "setup-set-option": {
+      const field = actionEl.dataset.field;
+      const value = actionEl.dataset.value;
+      if (field === "mastery" || field === "difficulty" || field === "order") {
+        state.setup[field] = value;
+      } else if (field === "limit") {
+        state.setup.limit = value === "all" ? "all" : Number(value);
+      } else if (field === "blankMode") {
+        state.setup.blankMode = value === "keyboard" ? "keyboard" : "wordBank";
+        updateSettings({ blankMode: state.setup.blankMode });
+      }
+      playTap();
+      renderSetup();
+      break;
+    }
+
+    case "setup-reset":
+      resetSetupState();
+      playTap();
+      renderSetup();
+      break;
+
+    case "setup-start": {
+      const selected = getSetupMatchedQuestions({ applyLimitAndOrder: true });
+      if (selected.length === 0) return;
+      playTap();
+      startQuizWithQuestions(selected, {
+        shuffle: false, // filterQuestions で既に order を反映済み
+        blankMode: state.setup.blankMode,
+      });
+      break;
+    }
+
     case "quit-quiz":
     case "go-home":
       playTap();
       goHome();
       break;
 
+    case "retry-weak":
+      if (state.lastRetryTargetQuestions.length === 0) return;
+      playTap();
+      startQuizWithQuestions(state.lastRetryTargetQuestions, { shuffle: false });
+      break;
+
     case "retry-session":
       playTap();
       startQuizWithQuestions(state.lastSessionQuestions, { shuffle: false });
+      break;
+
+    case "toggle-bookmark":
+      if (state.view !== "quiz") return;
+      handleToggleBookmark();
+      break;
+
+    case "set-confidence":
+      if (state.view !== "quiz") return;
+      setCurrentConfidence(actionEl.dataset.confidence);
       break;
 
     case "toggle-hint":
@@ -345,6 +606,7 @@ document.addEventListener("click", (e) => {
       if (state.quizUi.gradeResult) return;
       const nextMode = actionEl.dataset.mode === "keyboard" ? "keyboard" : "wordBank";
       state.quizUi.blankInputMode = nextMode;
+      updateSettings({ blankMode: nextMode });
       playTap();
       renderCurrentQuiz({ focusInput: nextMode === "keyboard" });
       break;
@@ -382,11 +644,44 @@ document.addEventListener("click", (e) => {
   }
 });
 
-/* テキスト入力同期（IME変換を妨げないよう全体再描画せず差分更新） */
-document.addEventListener("input", (e) => {
-  if (state.view !== "quiz" || state.quizUi.gradeResult) return;
+/* 詳細フィルタ画面の単元チェックボックス同期 */
+document.addEventListener("change", (e) => {
+  if (state.view !== "setup") return;
   const target = e.target;
   if (!(target instanceof HTMLInputElement)) return;
+  const unitId = target.dataset.setupUnit;
+  if (!unitId) return;
+
+  const prev = state.setup.unitIds;
+  if (target.checked) {
+    state.setup.unitIds = prev.includes(unitId) ? prev : [...prev, unitId];
+  } else {
+    state.setup.unitIds = prev.filter((id) => id !== unitId);
+  }
+  playTap();
+  renderSetup();
+});
+
+/* テキスト入力同期（IME変換を妨げないよう全体再描画せず差分更新） */
+document.addEventListener("input", (e) => {
+  if (state.view !== "quiz") return;
+  const target = e.target;
+  if (!(target instanceof HTMLInputElement)) return;
+
+  // 自分用メモの即時自動保存
+  if (target.id === "question-memo-input") {
+    const qId = target.dataset.memoQuestionId;
+    if (qId) {
+      saveQuestionMemo(qId, target.value);
+      const indicator = document.getElementById("memo-saved-indicator");
+      if (indicator) {
+        indicator.textContent = target.value.trim() ? "保存済み" : "";
+      }
+    }
+    return;
+  }
+
+  if (state.quizUi.gradeResult) return;
 
   if (target.id === "text-input-answer") {
     state.quizUi.userAnswer = target.value;
@@ -427,7 +722,8 @@ dom.btnHeaderHome.addEventListener("click", () => {
 });
 
 dom.btnSoundToggle.addEventListener("click", () => {
-  toggleSound();
+  const nextEnabled = toggleSound();
+  updateSettings({ sound: nextEnabled });
   updateSoundButtonUi();
 });
 
@@ -445,6 +741,12 @@ document.addEventListener("keydown", (e) => {
     activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
 
   if (e.key === "Enter") {
+    // メモ入力欄でのEnterはフォーカスを外すだけ（誤って次の問題へ進まないように）
+    if (activeEl instanceof HTMLInputElement && activeEl.id === "question-memo-input") {
+      e.preventDefault();
+      activeEl.blur();
+      return;
+    }
     if (state.quizUi.gradeResult) {
       e.preventDefault();
       advanceToNext();
@@ -461,6 +763,12 @@ document.addEventListener("keydown", (e) => {
   if (isTypingField) return;
 
   const lowerKey = e.key.toLowerCase();
+
+  if (lowerKey === "b") {
+    e.preventDefault();
+    handleToggleBookmark();
+    return;
+  }
 
   if (lowerKey === "h" && question.hint) {
     e.preventDefault();
@@ -521,5 +829,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 /* 初期化 */
+const { settings } = initStorage();
+setSoundEnabled(settings.sound);
 updateSoundButtonUi();
 loadQuestionData();
