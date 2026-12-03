@@ -4,6 +4,14 @@ export type BattleScope = 'all' | 'ch3' | 'ch4';
 
 export type RoomStatus = 'waiting' | 'playing' | 'finished';
 
+export interface ChatMessage {
+  id: string;
+  uid: string;
+  name: string;
+  text: string;
+  createdAt: number;
+}
+
 export interface BattlePlayer {
   uid: string;
   name: string;
@@ -26,15 +34,18 @@ export interface BattlePlayer {
 
 export interface BattleRoom {
   roomCode: string;
+  roomName: string;
   status: RoomStatus;
-  isPublic?: boolean;
+  isPublic: boolean;
   scope: BattleScope;
+  timeLimitSec: number;
   questionIds: string[];
   currentQuestionIndex: number;
   questionStartedAt: number;
   hostUid: string;
   guestUid: string | null;
   players: Record<string, BattlePlayer>;
+  messages: ChatMessage[];
   createdAt: number;
   updatedAt: number;
 }

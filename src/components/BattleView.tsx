@@ -8,6 +8,7 @@ import {
   Flame,
   LogOut,
   PlusCircle,
+  SlidersHorizontal,
   Swords,
   Users,
 } from 'lucide-react';
@@ -22,6 +23,7 @@ import {
 } from '../services/firebaseService';
 import type { BattlePlayer, BattleRoom, BattleScope } from '../types/battle';
 import type { QuizQuestion } from '../types/quiz';
+import { ChatPanel } from './ChatPanel';
 
 interface BattleViewProps {
   nickname: string;
@@ -31,7 +33,6 @@ interface BattleViewProps {
   initialRoomCode?: string;
 }
 
-const QUESTION_TIME_MS = 15000;
 const CHOICE_LABELS = ['A', 'B', 'C', 'D'];
 
 function getBattleChoices(q: QuizQuestion): {
@@ -77,8 +78,13 @@ export function BattleView({
   onOpenFirebaseModal,
   initialRoomCode = '',
 }: BattleViewProps) {
+  // Room Settings
+  const [roomName, setRoomName] = useState('');
   const [scope, setScope] = useState<BattleScope>('all');
+  const [questionCount, setQuestionCount] = useState<number>(8);
+  const [timeLimitSec, setTimeLimitSec] = useState<number>(15);
   const [isPublic, setIsPublic] = useState(true);
+
   const [joinCode, setJoinCode] = useState(initialRoomCode);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState<'create' | 'join' | null>(null);
@@ -92,6 +98,8 @@ export function BattleView({
   const [nowMs, setNowMs] = useState(Date.now());
   const [copiedCode, setCopiedCode] = useState(false);
   const cpuTimerRef = useRef<number | null>(null);
+
+  const roomTimeLimitMs = (room?.timeLimitSec ?? 15) * 1000;
 
   useEffect(() => {
     if (activeRoomCode || !firebaseReady) return;
@@ -129,7 +137,7 @@ export function BattleView({
   useEffect(() => {
     if (!room || room.status !== 'playing') return;
     const elapsed = nowMs - room.questionStartedAt;
-    if (elapsed < QUESTION_TIME_MS + 600) return;
+    if (elapsed < roomTimeLimitMs + 600) return;
 
     if (isCpuMatch) {
       const isLast = room.currentQuestionIndex + 1 >= room.questionIds.length;
@@ -150,7 +158,7 @@ export function BattleView({
         questionIndex: room.currentQuestionIndex,
       });
     }
-  }, [nowMs, room, isCpuMatch, myUid, activeRoomCode]);
+  }, [nowMs, room, roomTimeLimitMs, isCpuMatch, myUid, activeRoomCode]);
 
   useEffect(() => {
     if (!isCpuMatch || !room || room.status !== 'playing') return;
@@ -164,14 +172,15 @@ export function BattleView({
     if (!qObj) return;
 
     const { choices, correctIndex } = getBattleChoices(qObj);
-    const delay = 2400 + Math.floor(Math.random() * 4200);
+    const maxDelay = Math.min(roomTimeLimitMs - 1500, 6500);
+    const delay = 2000 + Math.floor(Math.random() * Math.max(1500, maxDelay - 2000));
     cpuTimerRef.current = window.setTimeout(() => {
       const cpuCorrect = Math.random() < 0.72;
       const choiceIndex = cpuCorrect
         ? correctIndex
         : (correctIndex + 1) % choices.length;
-      const remaining = Math.max(0, QUESTION_TIME_MS - delay);
-      const pts = cpuCorrect ? 100 + Math.round((remaining / QUESTION_TIME_MS) * 50) : 0;
+      const remaining = Math.max(0, roomTimeLimitMs - delay);
+      const pts = cpuCorrect ? 100 + Math.round((remaining / roomTimeLimitMs) * 50) : 0;
 
       setRoom((prev) => {
         if (!prev || prev.status !== 'playing' || prev.currentQuestionIndex !== qIdx) {
@@ -212,7 +221,7 @@ export function BattleView({
         window.clearTimeout(cpuTimerRef.current);
       }
     };
-  }, [isCpuMatch, room?.status, room?.currentQuestionIndex, myUid]);
+  }, [isCpuMatch, room?.status, room?.currentQuestionIndex, roomTimeLimitMs, myUid]);
 
   const questionMap = useMemo(() => {
     const map = new Map<string, QuizQuestion>();
@@ -224,12 +233,14 @@ export function BattleView({
     setErrorMsg(null);
     setLoadingAction('create');
     try {
-      const qIds = pickBattleQuestions(scope, 8);
+      const qIds = pickBattleQuestions(scope, questionCount);
       const res = await createBattleRoom({
         scope,
         questionIds: qIds,
         playerName: nickname,
         isPublic,
+        roomName,
+        timeLimitSec,
       });
       setIsCpuMatch(false);
       setMyUid(res.uid);
@@ -261,13 +272,16 @@ export function BattleView({
 
   const handleStartCpuMatch = () => {
     setErrorMsg(null);
-    const qIds = pickBattleQuestions(scope, 8);
+    const qIds = pickBattleQuestions(scope, questionCount);
     const uid = 'local_user';
     const now = Date.now();
     const cpuRoom: BattleRoom = {
       roomCode: 'CPU-SIM',
+      roomName: 'CPU対戦',
       status: 'playing',
+      isPublic: false,
       scope,
+      timeLimitSec,
       questionIds: qIds,
       currentQuestionIndex: 0,
       questionStartedAt: now,
@@ -293,6 +307,7 @@ export function BattleView({
           connectedAt: now,
         },
       },
+      messages: [],
       createdAt: now,
       updatedAt: now,
     };
@@ -314,9 +329,9 @@ export function BattleView({
 
     const { correctIndex } = getBattleChoices(qObj);
     const elapsedMs = Math.max(0, Date.now() - room.questionStartedAt);
-    const remainingMs = Math.max(0, QUESTION_TIME_MS - elapsedMs);
+    const remainingMs = Math.max(0, roomTimeLimitMs - elapsedMs);
     const isCorrect = choiceIndex === correctIndex;
-    const points = isCorrect ? 100 + Math.round((remainingMs / QUESTION_TIME_MS) * 50) : 0;
+    const points = isCorrect ? 100 + Math.round((remainingMs / roomTimeLimitMs) * 50) : 0;
 
     if (isCpuMatch) {
       setRoom((prev) => {
@@ -375,16 +390,25 @@ export function BattleView({
     }
   };
 
+  const formatScope = (sc: BattleScope) =>
+    sc === 'ch3' ? '第3章のみ' : sc === 'ch4' ? '第4章のみ' : '第3章・第4章';
+
+  // === 1. Waiting Room ===
   if (room && room.status === 'waiting') {
     return (
-      <div className="quiz-container">
-        <div className="card" style={{ textAlign: 'center', padding: '2.25rem 1.5rem' }}>
+      <div className="quiz-container" style={{ display: 'grid', gap: '1rem' }}>
+        <div className="card" style={{ textAlign: 'center', padding: '2rem 1.5rem' }}>
           <div style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--primary)' }}>
             対戦相手を待っています...
           </div>
-          <h2 style={{ margin: '0.35rem 0 1rem', fontSize: '1.35rem', fontWeight: 800 }}>
-            ルームコード
+          <h2 style={{ margin: '0.3rem 0 0.25rem', fontSize: '1.35rem', fontWeight: 800 }}>
+            {room.roomName || '対戦ルーム'}
           </h2>
+          <div style={{ fontSize: '0.82rem', color: 'var(--text-subtle)', marginBottom: '1rem' }}>
+            {formatScope(room.scope)} ／ {room.questionIds.length}問 ／ 1問{room.timeLimitSec}秒 ／{' '}
+            {room.isPublic ? '公開ルーム' : '招待限定'}
+          </div>
+
           <div className="room-code-display">{room.roomCode}</div>
           <p style={{ margin: '1rem 0 1.25rem', fontSize: '0.88rem', color: 'var(--text-muted)' }}>
             友だちにこの6桁のコード（または下の招待リンク）を共有してください。相手が参加すると自動で対戦が始まります。
@@ -405,10 +429,20 @@ export function BattleView({
             </button>
           </div>
         </div>
+
+        <ChatPanel
+          channelPath={`battle_rooms/__chat__/${room.roomCode}`}
+          title="ルーム内チャット"
+          nickname={nickname}
+          myUid={myUid}
+          quickPhrases={['待機中です！', 'よろしく！', 'すぐ始めよう！']}
+          compact
+        />
       </div>
     );
   }
 
+  // === 2. Playing or Finished ===
   if (room) {
     const playerList = Object.values(room.players);
     const me = room.players[myUid] ?? playerList[0];
@@ -421,7 +455,7 @@ export function BattleView({
         myScore > oppScore ? 'win' : myScore < oppScore ? 'lose' : 'draw';
 
       return (
-        <div className="quiz-container">
+        <div className="quiz-container" style={{ display: 'grid', gap: '1rem' }}>
           <div className="card" style={{ padding: '2rem 1.5rem', textAlign: 'center' }}>
             <div
               style={{
@@ -456,7 +490,7 @@ export function BattleView({
                 : 'DRAW! 引き分け！'}
             </h2>
             <p style={{ margin: '0 0 1.4rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-              全{room.questionIds.length}問のリアルタイムバトル結果
+              {room.roomName}（全{room.questionIds.length}問・1問{room.timeLimitSec}秒）
             </p>
 
             <div className="battle-scoreboard" style={{ textAlign: 'left', marginBottom: '1.5rem' }}>
@@ -495,6 +529,17 @@ export function BattleView({
               </button>
             </div>
           </div>
+
+          {!isCpuMatch && (
+            <ChatPanel
+              channelPath={`battle_rooms/__chat__/${room.roomCode}`}
+              title="対戦チャット（感想戦）"
+              nickname={nickname}
+              myUid={myUid}
+              quickPhrases={['対戦ありがとう！', '強かった！', 'もう1戦やろう！', 'GG!']}
+              compact
+            />
+          )}
         </div>
       );
     }
@@ -506,211 +551,291 @@ export function BattleView({
     const oppAnswer = opponent?.answers[qKey];
 
     const elapsedMs = Math.max(0, nowMs - room.questionStartedAt);
-    const remainingSec = Math.max(0, Math.ceil((QUESTION_TIME_MS - elapsedMs) / 1000));
-    const timerPercent = Math.max(0, Math.min(100, ((QUESTION_TIME_MS - elapsedMs) / QUESTION_TIME_MS) * 100));
+    const remainingSec = Math.max(0, Math.ceil((roomTimeLimitMs - elapsedMs) / 1000));
+    const timerPercent = Math.max(0, Math.min(100, ((roomTimeLimitMs - elapsedMs) / roomTimeLimitMs) * 100));
 
     const { choices, correctIndex } = qObj
       ? getBattleChoices(qObj)
       : { choices: [], correctIndex: 0 };
 
     return (
-      <div className="quiz-container">
-        <div
-          style={{
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            marginBottom: '0.75rem',
-          }}
-        >
-          <span style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-muted)' }}>
-            第 {qIdx + 1} 問 / {room.questionIds.length} 問
-          </span>
-          <button type="button" className="btn btn-outline btn-sm" onClick={handleLeaveRoom}>
-            退出
-          </button>
-        </div>
-
-        <div className="battle-scoreboard">
-          <div className="player-panel">
-            <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
-              {me?.name}（あなた）
-            </div>
-            <div className="player-score">{me?.score ?? 0} pt</div>
-            <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
-              {myAnswer ? '回答済み ✓' : '回答中...'}
-            </div>
-          </div>
-
-          <div className="vs-badge">{remainingSec}s</div>
-
-          <div className="player-panel right">
-            <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
-              {opponent?.name ?? '相手'}
-            </div>
-            <div className="player-score">{opponent?.score ?? 0} pt</div>
-            <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
-              {oppAnswer ? '回答済み ✓' : '思考中...'}
-            </div>
-          </div>
-        </div>
-
-        <div className="progress-bar-track" style={{ marginBottom: '1rem' }}>
+      <div className="quiz-container" style={{ display: 'grid', gap: '1rem' }}>
+        <div>
           <div
-            className="progress-bar-fill"
             style={{
-              width: `${timerPercent}%`,
-              background: remainingSec <= 4 ? 'var(--danger)' : 'var(--accent)',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              marginBottom: '0.75rem',
             }}
-          />
+          >
+            <span style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-muted)' }}>
+              {room.roomName} — 第 {qIdx + 1} 問 / {room.questionIds.length} 問
+            </span>
+            <button type="button" className="btn btn-outline btn-sm" onClick={handleLeaveRoom}>
+              退出
+            </button>
+          </div>
+
+          <div className="battle-scoreboard">
+            <div className="player-panel">
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
+                {me?.name}（あなた）
+              </div>
+              <div className="player-score">{me?.score ?? 0} pt</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
+                {myAnswer ? '回答済み ✓' : '回答中...'}
+              </div>
+            </div>
+
+            <div className="vs-badge">{remainingSec}s</div>
+
+            <div className="player-panel right">
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
+                {opponent?.name ?? '相手'}
+              </div>
+              <div className="player-score">{opponent?.score ?? 0} pt</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
+                {oppAnswer ? '回答済み ✓' : '思考中...'}
+              </div>
+            </div>
+          </div>
+
+          <div className="progress-bar-track" style={{ marginBottom: '1rem' }}>
+            <div
+              className="progress-bar-fill"
+              style={{
+                width: `${timerPercent}%`,
+                background: remainingSec <= 4 ? 'var(--danger)' : 'var(--accent)',
+              }}
+            />
+          </div>
+
+          {qObj && (
+            <div className="quiz-question-card">
+              <div className="quiz-meta">
+                <span className={`chapter-badge ${qObj.chapterNum === 4 ? 'ch4' : ''}`}>
+                  第{qObj.chapterNum}章・{UNITS.find((u) => u.id === qObj.unitId)?.title}
+                </span>
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-subtle)', fontWeight: 600 }}>
+                  スピードボーナス最大 +50pt
+                </span>
+              </div>
+
+              <h2 className="quiz-q-text">{qObj.prompt}</h2>
+
+              <div className="choices-list">
+                {choices.map((choice, idx) => {
+                  let cls = 'choice-btn';
+                  if (myAnswer) {
+                    if (idx === correctIndex) cls += ' correct';
+                    else if (idx === myAnswer.choiceIndex) cls += ' wrong';
+                  }
+                  return (
+                    <button
+                      key={idx}
+                      type="button"
+                      className={cls}
+                      disabled={Boolean(myAnswer)}
+                      onClick={() => handleAnswer(idx)}
+                    >
+                      <span className="choice-label">{CHOICE_LABELS[idx]}</span>
+                      <span>{choice}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {myAnswer && (
+                <div className={`explanation-box ${myAnswer.isCorrect ? '' : 'is-wrong'}`}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '0.45rem',
+                      fontWeight: 800,
+                      marginBottom: '0.25rem',
+                      color: myAnswer.isCorrect ? 'var(--success)' : 'var(--danger)',
+                    }}
+                  >
+                    <CheckCircle2 size={17} />
+                    <span>
+                      {myAnswer.isCorrect
+                        ? `正解！ +${myAnswer.points}pt`
+                        : '不正解… 相手の回答を待っています'}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+                    {qObj.explanation}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
-        {qObj && (
-          <div className="quiz-question-card">
-            <div className="quiz-meta">
-              <span className={`chapter-badge ${qObj.chapterNum === 4 ? 'ch4' : ''}`}>
-                第{qObj.chapterNum}章・{UNITS.find((u) => u.id === qObj.unitId)?.title}
-              </span>
-              <span style={{ fontSize: '0.78rem', color: 'var(--text-subtle)', fontWeight: 600 }}>
-                スピードボーナス最大 +50pt
-              </span>
-            </div>
-
-            <h2 className="quiz-q-text">{qObj.prompt}</h2>
-
-            <div className="choices-list">
-              {choices.map((choice, idx) => {
-                let cls = 'choice-btn';
-                if (myAnswer) {
-                  if (idx === correctIndex) cls += ' correct';
-                  else if (idx === myAnswer.choiceIndex) cls += ' wrong';
-                }
-                return (
-                  <button
-                    key={idx}
-                    type="button"
-                    className={cls}
-                    disabled={Boolean(myAnswer)}
-                    onClick={() => handleAnswer(idx)}
-                  >
-                    <span className="choice-label">{CHOICE_LABELS[idx]}</span>
-                    <span>{choice}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {myAnswer && (
-              <div className={`explanation-box ${myAnswer.isCorrect ? '' : 'is-wrong'}`}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '0.45rem',
-                    fontWeight: 800,
-                    marginBottom: '0.25rem',
-                    color: myAnswer.isCorrect ? 'var(--success)' : 'var(--danger)',
-                  }}
-                >
-                  <CheckCircle2 size={17} />
-                  <span>
-                    {myAnswer.isCorrect
-                      ? `正解！ +${myAnswer.points}pt`
-                      : '不正解… 相手の回答を待っています'}
-                  </span>
-                </div>
-                <div style={{ fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-                  {qObj.explanation}
-                </div>
-              </div>
-            )}
-          </div>
+        {!isCpuMatch && (
+          <ChatPanel
+            channelPath={`battle_rooms/__chat__/${room.roomCode}`}
+            title="ルームチャット"
+            nickname={nickname}
+            myUid={myUid}
+            quickPhrases={['よろしく！', 'ナイス！', 'むずい！', 'おしい！']}
+            compact
+          />
         )}
       </div>
     );
   }
 
+  // === 3. Battle Lobby ===
   return (
-    <div style={{ maxWidth: 880, margin: '0 auto' }}>
+    <div style={{ maxWidth: 940, margin: '0 auto' }}>
+      {/* Player & Room Settings Card */}
       <div className="card" style={{ marginBottom: '1rem' }}>
         <div
           style={{
             display: 'flex',
-            flexWrap: 'wrap',
             alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: '1rem',
+            gap: '0.5rem',
+            marginBottom: '0.85rem',
+          }}
+        >
+          <SlidersHorizontal size={19} color="var(--primary)" />
+          <h2 style={{ margin: 0, fontSize: '1.15rem', fontWeight: 800 }}>
+            プレイヤー＆ルーム設定
+          </h2>
+        </div>
+
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+            gap: '0.75rem',
           }}
         >
           <div>
-            <h2
+            <label
+              htmlFor="battle-nickname"
               style={{
-                margin: '0 0 0.25rem',
-                fontSize: '1.3rem',
-                fontWeight: 800,
-                display: 'flex',
-                alignItems: 'center',
-                gap: '0.5rem',
+                display: 'block',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-subtle)',
+                marginBottom: '0.25rem',
               }}
             >
-              <Swords size={22} color="var(--primary)" />
-              リアルタイム早押し対戦ロビー
-            </h2>
-            <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--text-muted)' }}>
-              早押し対応問題（4択・○×）から8問出題！正確さと回答スピードでポイントを競おう。
-            </p>
+              ニックネーム
+            </label>
+            <input
+              id="battle-nickname"
+              type="text"
+              className="input-field"
+              value={nickname}
+              maxLength={16}
+              onChange={(e) => onChangeNickname(e.target.value)}
+            />
           </div>
 
-          <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', alignItems: 'center' }}>
-            <div>
-              <label
-                htmlFor="battle-nickname"
-                style={{
-                  display: 'block',
-                  fontSize: '0.75rem',
-                  fontWeight: 700,
-                  color: 'var(--text-subtle)',
-                  marginBottom: '0.2rem',
-                }}
-              >
-                ニックネーム
-              </label>
-              <input
-                id="battle-nickname"
-                type="text"
-                className="input-field"
-                value={nickname}
-                maxLength={16}
-                onChange={(e) => onChangeNickname(e.target.value)}
-                style={{ width: 165 }}
-              />
-            </div>
+          <div>
+            <label
+              htmlFor="battle-room-name"
+              style={{
+                display: 'block',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-subtle)',
+                marginBottom: '0.25rem',
+              }}
+            >
+              ルーム名（任意）
+            </label>
+            <input
+              id="battle-room-name"
+              type="text"
+              className="input-field"
+              placeholder={`${nickname || 'ホスト'}の部屋`}
+              value={roomName}
+              maxLength={24}
+              onChange={(e) => setRoomName(e.target.value)}
+            />
+          </div>
 
-            <div>
-              <label
-                htmlFor="battle-scope"
-                style={{
-                  display: 'block',
-                  fontSize: '0.75rem',
-                  fontWeight: 700,
-                  color: 'var(--text-subtle)',
-                  marginBottom: '0.2rem',
-                }}
-              >
-                出題範囲
-              </label>
-              <select
-                id="battle-scope"
-                className="input-field"
-                value={scope}
-                onChange={(e) => setScope(e.target.value as BattleScope)}
-                style={{ width: 150 }}
-              >
-                <option value="all">第3章・第4章</option>
-                <option value="ch3">第3章のみ</option>
-                <option value="ch4">第4章のみ</option>
-              </select>
-            </div>
+          <div>
+            <label
+              htmlFor="battle-scope"
+              style={{
+                display: 'block',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-subtle)',
+                marginBottom: '0.25rem',
+              }}
+            >
+              出題範囲
+            </label>
+            <select
+              id="battle-scope"
+              className="input-field"
+              value={scope}
+              onChange={(e) => setScope(e.target.value as BattleScope)}
+            >
+              <option value="all">第3章・第4章すべて</option>
+              <option value="ch3">第3章のみ</option>
+              <option value="ch4">第4章のみ</option>
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="battle-qcount"
+              style={{
+                display: 'block',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-subtle)',
+                marginBottom: '0.25rem',
+              }}
+            >
+              問題数
+            </label>
+            <select
+              id="battle-qcount"
+              className="input-field"
+              value={questionCount}
+              onChange={(e) => setQuestionCount(Number(e.target.value))}
+            >
+              <option value={5}>5問（サクッと）</option>
+              <option value={8}>8問（標準）</option>
+              <option value={10}>10問（しっかり）</option>
+              <option value={15}>15問（テスト直前）</option>
+            </select>
+          </div>
+
+          <div>
+            <label
+              htmlFor="battle-timelimit"
+              style={{
+                display: 'block',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-subtle)',
+                marginBottom: '0.25rem',
+              }}
+            >
+              1問の制限時間
+            </label>
+            <select
+              id="battle-timelimit"
+              className="input-field"
+              value={timeLimitSec}
+              onChange={(e) => setTimeLimitSec(Number(e.target.value))}
+            >
+              <option value={10}>10秒（ハイスピード）</option>
+              <option value={15}>15秒（標準）</option>
+              <option value={20}>20秒（じっくり）</option>
+              <option value={30}>30秒（ゆったり）</option>
+            </select>
           </div>
         </div>
       </div>
@@ -823,7 +948,7 @@ export function BattleView({
                 <span>
                   {loadingAction === 'create'
                     ? 'ルーム作成中...'
-                    : '新しく部屋を作る（ホスト）'}
+                    : 'この設定で部屋を作る（ホスト）'}
                 </span>
               </button>
 
@@ -871,10 +996,10 @@ export function BattleView({
               }}
             >
               <Bot size={19} color="var(--accent)" />
-              <span>CPU対戦（設定不要・すぐ遊べる）</span>
+              <span>CPU対戦（すぐ遊べる）</span>
             </div>
             <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-              AI対戦相手（保健ロボ）と1対1のスピード勝負をすぐに体験できます。定期テスト前の腕試しに！
+              上の設定（{formatScope(scope)}・{questionCount}問・1問{timeLimitSec}秒）でAI対戦相手（保健ロボ）と1対1のスピード勝負ができます。
             </p>
           </div>
           <button
@@ -890,87 +1015,93 @@ export function BattleView({
       </div>
 
       {firebaseReady && (
-        <div className="card" style={{ marginTop: '1.15rem' }}>
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              marginBottom: '0.75rem',
-            }}
-          >
-            <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 800 }}>
-              公開ルーム一覧（待機中：{publicRooms.length}件）
-            </h3>
-            <span style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
-              リアルタイム自動更新
-            </span>
+        <div className="battle-lobby-grid" style={{ marginTop: '1.15rem' }}>
+          {/* Public Rooms List */}
+          <div className="card">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                marginBottom: '0.75rem',
+              }}
+            >
+              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 800 }}>
+                公開ルーム一覧（待機中：{publicRooms.length}件）
+              </h3>
+              <span style={{ fontSize: '0.74rem', color: 'var(--text-subtle)' }}>
+                自動更新
+              </span>
+            </div>
+
+            {publicRooms.length === 0 ? (
+              <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+                現在待機中の公開ルームはありません。「この設定で部屋を作る」から公開ルームを作成するとここに表示されます。
+              </p>
+            ) : (
+              <div style={{ display: 'grid', gap: '0.6rem' }}>
+                {publicRooms.map((r) => {
+                  const host = r.players[r.hostUid];
+                  return (
+                    <div
+                      key={r.roomCode}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '0.75rem',
+                        flexWrap: 'wrap',
+                        padding: '0.75rem 0.9rem',
+                        borderRadius: 'var(--radius-md)',
+                        background: 'var(--surface-subtle)',
+                        border: '1px solid var(--border)',
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
+                          {r.roomName || `${host?.name ?? 'ホスト'}の部屋`}
+                          <span
+                            style={{
+                              marginLeft: '0.45rem',
+                              fontSize: '0.73rem',
+                              fontFamily: 'monospace',
+                              color: 'var(--primary-text)',
+                              background: 'var(--primary-soft)',
+                              padding: '0.1rem 0.42rem',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            {r.roomCode}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)', marginTop: '0.15rem' }}>
+                          ホスト：{host?.name ?? 'ホスト'} ／ {formatScope(r.scope)} ／{' '}
+                          {r.questionIds.length}問・{r.timeLimitSec}秒
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={loadingAction !== null}
+                        onClick={() => handleJoinRoom(r.roomCode)}
+                      >
+                        <Swords size={14} />
+                        <span>対戦する</span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
-          {publicRooms.length === 0 ? (
-            <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-              現在待機中の公開ルームはありません。「新しく部屋を作る」から公開ルームを作成するとここに表示されます。
-            </p>
-          ) : (
-            <div style={{ display: 'grid', gap: '0.6rem' }}>
-              {publicRooms.map((r) => {
-                const host = r.players[r.hostUid];
-                const scopeLabel =
-                  r.scope === 'ch3'
-                    ? '第3章のみ'
-                    : r.scope === 'ch4'
-                    ? '第4章のみ'
-                    : '第3章・第4章';
-                return (
-                  <div
-                    key={r.roomCode}
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '0.75rem',
-                      flexWrap: 'wrap',
-                      padding: '0.75rem 0.95rem',
-                      borderRadius: 'var(--radius-md)',
-                      background: 'var(--surface-subtle)',
-                      border: '1px solid var(--border)',
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
-                        {host?.name ?? 'ホスト'} の部屋
-                        <span
-                          style={{
-                            marginLeft: '0.5rem',
-                            fontSize: '0.75rem',
-                            fontFamily: 'monospace',
-                            color: 'var(--primary-text)',
-                            background: 'var(--primary-soft)',
-                            padding: '0.12rem 0.45rem',
-                            borderRadius: '6px',
-                          }}
-                        >
-                          {r.roomCode}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-subtle)' }}>
-                        出題範囲：{scopeLabel}（{r.questionIds.length}問）
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      disabled={loadingAction !== null}
-                      onClick={() => handleJoinRoom(r.roomCode)}
-                    >
-                      <Swords size={14} />
-                      <span>対戦する</span>
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+          {/* Lobby Chat */}
+          <ChatPanel
+            channelPath="battle_rooms/__lobby_chat__"
+            title="ロビーチャット（対戦募集・雑談）"
+            nickname={nickname}
+            quickPhrases={['対戦相手募集！', '第3章で勝負！', '第4章で勝負！', 'よろしく！']}
+          />
         </div>
       )}
     </div>

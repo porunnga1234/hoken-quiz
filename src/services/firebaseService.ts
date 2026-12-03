@@ -5,6 +5,7 @@ import {
   getDatabase,
   limitToLast,
   onValue,
+  push,
   query,
   ref,
   runTransaction,
@@ -12,7 +13,14 @@ import {
   type Database,
 } from 'firebase/database';
 import { STATIC_FIREBASE_CONFIG } from '../config/firebaseConfig';
-import type { BattlePlayer, BattleRoom, BattleScope, FirebaseWebConfig, RoomStatus } from '../types/battle';
+import type {
+  BattlePlayer,
+  BattleRoom,
+  BattleScope,
+  ChatMessage,
+  FirebaseWebConfig,
+  RoomStatus,
+} from '../types/battle';
 
 const FB_CONFIG_STORAGE_KEY = 'hoken_quiz_firebase_config_v1';
 const CLIENT_UID_STORAGE_KEY = 'hoken_quiz_client_uid_v1';
@@ -206,15 +214,18 @@ function normalizeRoom(raw: unknown): BattleRoom | null {
   }
   return {
     roomCode: r.roomCode ?? '',
+    roomName: r.roomName ?? '',
     status: r.status ?? 'waiting',
     isPublic: r.isPublic !== false,
     scope: r.scope ?? 'all',
+    timeLimitSec: typeof r.timeLimitSec === 'number' && r.timeLimitSec >= 5 ? r.timeLimitSec : 15,
     questionIds: Array.isArray(r.questionIds) ? r.questionIds : [],
     currentQuestionIndex: r.currentQuestionIndex ?? 0,
     questionStartedAt: r.questionStartedAt ?? Date.now(),
     hostUid: r.hostUid ?? '',
     guestUid: r.guestUid ?? null,
     players,
+    messages: [],
     createdAt: r.createdAt ?? Date.now(),
     updatedAt: r.updatedAt ?? Date.now(),
   };
@@ -264,6 +275,8 @@ export async function createBattleRoom(params: {
   questionIds: string[];
   playerName: string;
   isPublic?: boolean;
+  roomName?: string;
+  timeLimitSec?: number;
 }): Promise<{ roomCode: string; uid: string }> {
   const db = ensureDatabase();
   const uid = await withTimeout(resolvePlayerUid(), 6000, '認証');
@@ -276,11 +289,17 @@ export async function createBattleRoom(params: {
       if (snap.exists()) continue;
 
       const now = Date.now();
+      const hostName = params.playerName.trim() || 'ホスト';
+      const roomName = (params.roomName ?? '').trim().slice(0, 24) || `${hostName}の部屋`;
+      const timeLimitSec = params.timeLimitSec && params.timeLimitSec >= 5 ? params.timeLimitSec : 15;
+
       const room: BattleRoom = {
         roomCode,
+        roomName,
         status: 'waiting',
         isPublic: params.isPublic !== false,
         scope: params.scope,
+        timeLimitSec,
         questionIds: params.questionIds,
         currentQuestionIndex: 0,
         questionStartedAt: now,
@@ -289,7 +308,7 @@ export async function createBattleRoom(params: {
         players: {
           [uid]: {
             uid,
-            name: params.playerName.trim() || 'ホスト',
+            name: hostName,
             score: 0,
             correctCount: 0,
             answeredUpTo: -1,
@@ -297,6 +316,7 @@ export async function createBattleRoom(params: {
             connectedAt: now,
           },
         },
+        messages: [],
         createdAt: now,
         updatedAt: now,
       };
@@ -399,7 +419,7 @@ export function subscribePublicRooms(
   onError?: (err: Error) => void
 ): () => void {
   const db = ensureDatabase();
-  const roomsQuery = query(ref(db, 'battle_rooms'), limitToLast(30));
+  const roomsQuery = query(ref(db, 'battle_rooms'), limitToLast(40));
   return onValue(
     roomsQuery,
     (snap) => {
@@ -410,10 +430,12 @@ export function subscribePublicRooms(
       const rawMap = snap.val() as Record<string, unknown>;
       const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
       const list: BattleRoom[] = [];
-      for (const val of Object.values(rawMap)) {
+      for (const [key, val] of Object.entries(rawMap)) {
+        if (key.startsWith('__')) continue;
         const r = normalizeRoom(val);
         if (
           r &&
+          r.roomCode &&
           r.status === 'waiting' &&
           r.isPublic !== false &&
           !r.guestUid &&
@@ -429,6 +451,73 @@ export function subscribePublicRooms(
       onError?.(formatFirebaseError(err));
     }
   );
+}
+
+function parseChatSnapshot(raw: unknown): ChatMessage[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const entries = Object.entries(raw as Record<string, Partial<ChatMessage>>);
+  const msgs: ChatMessage[] = [];
+  for (const [id, m] of entries) {
+    if (!m || typeof m.text !== 'string') continue;
+    msgs.push({
+      id,
+      uid: m.uid ?? '',
+      name: m.name ?? 'プレイヤー',
+      text: m.text,
+      createdAt: m.createdAt ?? 0,
+    });
+  }
+  msgs.sort((a, b) => a.createdAt - b.createdAt);
+  return msgs;
+}
+
+export function subscribeChatChannel(
+  channelPath: string,
+  onUpdate: (messages: ChatMessage[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const db = ensureDatabase();
+  const chatQuery = query(ref(db, channelPath), limitToLast(40));
+  return onValue(
+    chatQuery,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate([]);
+        return;
+      }
+      onUpdate(parseChatSnapshot(snap.val()));
+    },
+    (err) => {
+      onError?.(formatFirebaseError(err));
+    }
+  );
+}
+
+export async function sendChatMessage(params: {
+  channelPath: string;
+  name: string;
+  text: string;
+}): Promise<void> {
+  const cleaned = params.text.trim().slice(0, 120);
+  if (!cleaned) return;
+  const db = ensureDatabase();
+  const uid = await withTimeout(resolvePlayerUid(), 5000, '認証');
+  const listRef = ref(db, params.channelPath);
+  const newMsgRef = push(listRef);
+  try {
+    await withTimeout(
+      set(newMsgRef, {
+        uid,
+        name: params.name.trim().slice(0, 16) || 'プレイヤー',
+        text: cleaned,
+        createdAt: Date.now(),
+      }),
+      6000,
+      'チャット送信'
+    );
+  } catch (err) {
+    throw formatFirebaseError(err);
+  }
 }
 
 export async function submitBattleAnswer(params: {
