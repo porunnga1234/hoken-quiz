@@ -448,3 +448,46 @@ export function calculateStudyStreak(studyDates, now = new Date()) {
   }
   return streak;
 }
+
+/**
+ * 模擬テストの受験履歴を hokenApp_v1_stats.mockHistory に保存する
+ * @param {{ score: number, total: number, timeSec: number, scope?: string, limitSec?: number, rank?: string, timedOut?: boolean, now?: Date }} entry
+ */
+export function recordMockHistory({
+  score,
+  total,
+  timeSec,
+  scope = "all",
+  limitSec = 900,
+  rank = "C",
+  timedOut = false,
+  now = new Date(),
+}) {
+  const nowIso = now.toISOString();
+  const todayKey = formatLocalDateKey(now);
+  const nextStudyDates = statsCache.studyDates.includes(todayKey)
+    ? statsCache.studyDates
+    : [...statsCache.studyDates, todayKey].sort();
+
+  const record = {
+    date: nowIso,
+    score: toNonNegativeInt(score, 0),
+    total: toNonNegativeInt(total, 0),
+    timeSec: toNonNegativeInt(timeSec, 0),
+    scope: typeof scope === "string" ? scope : "all",
+    limitSec: toNonNegativeInt(limitSec, 900),
+    rank: typeof rank === "string" ? rank : "C",
+    timedOut: Boolean(timedOut),
+  };
+
+  const nextHistory = [record, ...(statsCache.mockHistory || [])].slice(0, 50);
+
+  statsCache = {
+    ...statsCache,
+    studyDates: nextStudyDates,
+    mockHistory: nextHistory,
+  };
+  safeWriteJson(STORAGE_KEYS.STATS, statsCache);
+  return record;
+}
+

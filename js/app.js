@@ -4,20 +4,27 @@
 
 import {
   SPECIAL_TRAININGS,
+  createEmptyAnswer,
+  createMockSession,
   createQuizSession,
   filterQuestions,
+  getMockCandidateQuestions,
   getReviewQuestions,
   getSpecialTrainingQuestions,
+  gradeMockSession,
   gradeQuestion,
   isAnswerReady,
   summarizeSession,
 } from "./quizEngine.js";
 import {
+  formatTimer,
   renderHomeView,
+  renderMockSetupView,
   renderQuizView,
   renderResultView,
   renderSetupView,
   renderStatusView,
+  renderSummaryView,
 } from "./uiRenderer.js";
 import {
   isSoundEnabled,
@@ -37,6 +44,7 @@ import {
   getStats,
   getStorageNotice,
   initStorage,
+  recordMockHistory,
   recordQuestionAnswer,
   saveQuestionMemo,
   toggleQuestionBookmark,
@@ -48,10 +56,11 @@ const DATA_URL = "./data/sample_questions.json";
 const ALL_QUESTION_TYPES = ["choice", "multi_blank", "true_false", "text_input", "multi_select"];
 
 const state = {
-  view: "status", // "status" | "home" | "setup" | "quiz" | "result"
+  view: "status", // "status" | "home" | "setup" | "mock-setup" | "summary" | "quiz" | "result"
   deckData: null,
   unitsMap: new Map(),
   session: null,
+  mockTimerId: null,
   lastSessionQuestions: [],
   lastRetryTargetQuestions: [],
   setup: {
@@ -63,6 +72,17 @@ const state = {
     limit: "all",
     order: "random",
     blankMode: "wordBank",
+  },
+  mockSetup: {
+    scope: "all",
+    count: 20,
+    timeMinutes: 15,
+  },
+  summaryUi: {
+    unitId: "all",
+    bookmarkedOnly: false,
+    redSheetOn: true,
+    revealedMaskIds: new Set(),
   },
   quizUi: {
     userAnswer: null,
@@ -81,16 +101,34 @@ const dom = {
   viewSetup: document.getElementById("view-setup"),
   viewQuiz: document.getElementById("view-quiz"),
   viewResult: document.getElementById("view-result"),
+  viewMockSetup: document.getElementById("view-mock-setup"),
+  viewSummary: document.getElementById("view-summary"),
   statusContainer: document.getElementById("status-container"),
   homeContainer: document.getElementById("home-container"),
   setupContainer: document.getElementById("setup-container"),
   quizContainer: document.getElementById("quiz-container"),
   resultContainer: document.getElementById("result-container"),
+  mockSetupContainer: document.getElementById("mock-setup-container"),
+  summaryContainer: document.getElementById("summary-container"),
+  bottomNav: document.getElementById("bottom-nav"),
   btnHeaderHome: document.getElementById("btn-header-home"),
   btnSoundToggle: document.getElementById("btn-sound-toggle"),
   soundIcon: document.getElementById("sound-icon"),
   soundLabel: document.getElementById("sound-label"),
 };
+
+function updateBottomNav(nextView) {
+  if (!dom.bottomNav) return;
+  const hideNav = nextView === "status" || nextView === "quiz";
+  dom.bottomNav.hidden = hideNav;
+  document.body.classList.toggle("has-bottom-nav", !hideNav);
+
+  dom.bottomNav.querySelectorAll(".bottom-nav-btn").forEach((btn) => {
+    const isActive = btn.dataset.navView === nextView;
+    btn.classList.toggle("is-active", isActive);
+    btn.setAttribute("aria-current", isActive ? "page" : "false");
+  });
+}
 
 function switchView(nextView) {
   state.view = nextView;
@@ -99,6 +137,9 @@ function switchView(nextView) {
   dom.viewSetup.hidden = nextView !== "setup";
   dom.viewQuiz.hidden = nextView !== "quiz";
   dom.viewResult.hidden = nextView !== "result";
+  if (dom.viewMockSetup) dom.viewMockSetup.hidden = nextView !== "mock-setup";
+  if (dom.viewSummary) dom.viewSummary.hidden = nextView !== "summary";
+  updateBottomNav(nextView);
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
@@ -232,8 +273,204 @@ function syncInlineBlankSlotPreview(blankIndex) {
   slotEl.classList.toggle("is-filled", currentVal.length > 0);
 }
 
+function stopMockTimer() {
+  if (state.mockTimerId !== null) {
+    window.clearInterval(state.mockTimerId);
+    state.mockTimerId = null;
+  }
+}
+
+function isMockInProgress() {
+  return state.view === "quiz" && state.session?.mode === "mock";
+}
+
+function confirmLeaveIfMock() {
+  if (!isMockInProgress()) return true;
+  const ok = window.confirm(
+    "模擬テストの途中です。中断して終了しますか？（途中経過は保存されません）"
+  );
+  if (ok) {
+    stopMockTimer();
+    state.session = null;
+  }
+  return ok;
+}
+
+function syncMockAnswerToSession() {
+  if (!state.session || state.session.mode !== "mock") return;
+  const idx = state.session.currentIndex;
+  const q = state.session.questions[idx];
+  if (!q) return;
+
+  const val = state.quizUi.userAnswer;
+  if (q.type === "multi_blank") {
+    state.session.answers[idx] = { ...(val || {}) };
+  } else if (q.type === "multi_select") {
+    state.session.answers[idx] = Array.isArray(val) ? [...val] : [];
+  } else {
+    state.session.answers[idx] = val;
+  }
+
+  // パレット上の回答済み状態を軽量同期
+  const paletteBtn = dom.quizContainer.querySelector(
+    `.mock-palette-btn[data-index="${idx}"]`
+  );
+  if (paletteBtn) {
+    const ready = isAnswerReady(q, state.session.answers[idx]);
+    paletteBtn.classList.toggle("is-answered", ready);
+  }
+}
+
+function loadMockQuestionState(index) {
+  if (!state.session || state.session.mode !== "mock") return;
+  const clamped = Math.max(0, Math.min(index, state.session.questions.length - 1));
+  state.session.currentIndex = clamped;
+  const question = state.session.questions[clamped];
+  initQuestionUiState(question);
+
+  const savedAns = state.session.answers[clamped];
+  if (savedAns !== undefined) {
+    if (question.type === "multi_blank") {
+      state.quizUi.userAnswer = { ...(savedAns || {}) };
+    } else if (question.type === "multi_select") {
+      state.quizUi.userAnswer = Array.isArray(savedAns) ? [...savedAns] : [];
+    } else {
+      state.quizUi.userAnswer = savedAns;
+    }
+  } else {
+    state.quizUi.userAnswer = createEmptyAnswer(question);
+  }
+}
+
+function moveMockToIndex(nextIndex) {
+  if (!state.session || state.session.mode !== "mock") return;
+  syncMockAnswerToSession();
+  loadMockQuestionState(nextIndex);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  renderCurrentQuiz({ focusInput: true });
+}
+
+function updateMockTimerDom(remainingSec) {
+  const timerEl = document.getElementById("mock-timer-display");
+  if (!timerEl) return;
+  timerEl.textContent = `⏱ ${formatTimer(remainingSec)}`;
+  timerEl.classList.toggle("is-warning", remainingSec <= 60 && remainingSec > 10);
+  timerEl.classList.toggle("is-danger", remainingSec <= 10);
+}
+
+function startMockTimer() {
+  stopMockTimer();
+  state.mockTimerId = window.setInterval(() => {
+    if (!state.session || state.session.mode !== "mock") {
+      stopMockTimer();
+      return;
+    }
+    const elapsedSec = Math.floor((Date.now() - state.session.startedAt) / 1000);
+    const remaining = Math.max(0, state.session.timeLimitSec - elapsedSec);
+    state.session.remainingSec = remaining;
+    updateMockTimerDom(remaining);
+
+    if (remaining <= 0) {
+      finishMockTest({ timedOut: true });
+    }
+  }, 1000);
+}
+
+function renderMockSetup() {
+  if (!state.deckData) return;
+  const candidates = getMockCandidateQuestions(
+    state.deckData.questions || [],
+    state.mockSetup.scope
+  );
+  renderMockSetupView(dom.mockSetupContainer, {
+    mockSetup: state.mockSetup,
+    candidateCount: candidates.length,
+    mockHistory: getStats().mockHistory || [],
+  });
+}
+
+function openMockSetupView() {
+  if (!state.deckData) return;
+  if (!confirmLeaveIfMock()) return;
+  renderMockSetup();
+  switchView("mock-setup");
+}
+
+function startMockTest() {
+  if (!state.deckData) return;
+  const session = createMockSession(state.deckData.questions || [], state.mockSetup);
+  if (session.questions.length === 0) return;
+
+  stopMockTimer();
+  state.session = session;
+  loadMockQuestionState(0);
+  switchView("quiz");
+  renderCurrentQuiz({ focusInput: true });
+  startMockTimer();
+}
+
+function finishMockTest({ timedOut = false } = {}) {
+  if (!state.session || state.session.mode !== "mock") return;
+  syncMockAnswerToSession();
+
+  if (!timedOut) {
+    const unansweredCount = state.session.questions.filter(
+      (q, i) => !isAnswerReady(q, state.session.answers[i])
+    ).length;
+    if (unansweredCount > 0) {
+      const ok = window.confirm(
+        `未回答の問題が ${unansweredCount} 問あります。このまま提出して採点しますか？`
+      );
+      if (!ok) return;
+    }
+  }
+
+  stopMockTimer();
+  const summary = gradeMockSession(state.session, state.unitsMap, { timedOut });
+
+  // 各問題の正誤を既存の習熟度ストレージへも反映
+  for (const rec of summary.records) {
+    recordQuestionAnswer(rec.question.id, {
+      isCorrect: rec.result.isCorrect,
+      confidence: rec.result.isCorrect ? "confident" : "unsure",
+    });
+  }
+
+  recordMockHistory({
+    score: summary.correctCount,
+    total: summary.total,
+    timeSec: summary.elapsedSec,
+    scope: summary.scope,
+    limitSec: summary.timeLimitSec,
+    rank: summary.rank,
+    timedOut: summary.timedOut,
+  });
+
+  state.lastRetryTargetQuestions = summary.wrongQuestions || [];
+  playComplete();
+  renderResultView(dom.resultContainer, summary, getProgressMap());
+  switchView("result");
+}
+
+function renderSummary() {
+  if (!state.deckData) return;
+  renderSummaryView(dom.summaryContainer, {
+    deckData: state.deckData,
+    progressMap: getProgressMap(),
+    summaryUi: state.summaryUi,
+  });
+}
+
+function openSummaryView() {
+  if (!state.deckData) return;
+  if (!confirmLeaveIfMock()) return;
+  renderSummary();
+  switchView("summary");
+}
+
 function startQuizWithQuestions(questions, { shuffle = false, blankMode = null } = {}) {
   if (!Array.isArray(questions) || questions.length === 0) return;
+  stopMockTimer();
   state.lastSessionQuestions = [...questions];
   state.session = createQuizSession(questions, { shuffle });
   initQuestionUiState(state.session.questions[0], blankMode);
@@ -242,6 +479,7 @@ function startQuizWithQuestions(questions, { shuffle = false, blankMode = null }
 }
 
 function submitAnswer({ skipped = false } = {}) {
+  if (state.session?.mode === "mock") return;
   const question = getCurrentQuestion();
   if (!question || state.quizUi.gradeResult) return;
   if (!skipped && !isAnswerReady(question, state.quizUi.userAnswer)) return;
@@ -327,6 +565,7 @@ function advanceToNext() {
 
 function goHome() {
   if (!state.deckData) return;
+  stopMockTimer();
   const questions = state.deckData.questions || [];
   const stats = getStats();
   const trainingCounts = {};
@@ -368,6 +607,7 @@ function pickWordBankValue(word) {
     }
   }
   state.quizUi.activeBlankIndex = nextActive;
+  syncMockAnswerToSession();
   playTap();
   renderCurrentQuiz();
 }
@@ -532,8 +772,143 @@ document.addEventListener("click", (e) => {
       break;
     }
 
+    case "open-mock-setup":
+      playTap();
+      openMockSetupView();
+      break;
+
+    case "mock-set-option": {
+      const field = actionEl.dataset.field;
+      const value = actionEl.dataset.value;
+      if (field === "scope") {
+        state.mockSetup.scope = value;
+      } else if (field === "count") {
+        state.mockSetup.count = Number(value) || 20;
+      } else if (field === "timeMinutes") {
+        state.mockSetup.timeMinutes = Number(value) || 15;
+      }
+      playTap();
+      renderMockSetup();
+      break;
+    }
+
+    case "mock-start":
+    case "retry-mock":
+      playTap();
+      startMockTest();
+      break;
+
+    case "mock-prev":
+      if (!isMockInProgress() || state.session.currentIndex <= 0) return;
+      playTap();
+      moveMockToIndex(state.session.currentIndex - 1);
+      break;
+
+    case "mock-next":
+      if (!isMockInProgress()) return;
+      if (state.session.currentIndex + 1 < state.session.questions.length) {
+        playTap();
+        moveMockToIndex(state.session.currentIndex + 1);
+      }
+      break;
+
+    case "mock-jump": {
+      if (!isMockInProgress()) return;
+      const idx = Number(actionEl.dataset.index);
+      if (Number.isInteger(idx) && idx >= 0 && idx < state.session.questions.length) {
+        playTap();
+        moveMockToIndex(idx);
+      }
+      break;
+    }
+
+    case "mock-finish":
+      if (!isMockInProgress()) return;
+      playTap();
+      finishMockTest({ timedOut: false });
+      break;
+
+    case "open-summary":
+      playTap();
+      openSummaryView();
+      break;
+
+    case "summary-select-unit": {
+      const nextUnitId = actionEl.dataset.unitId || "all";
+      state.summaryUi.unitId = nextUnitId;
+      playTap();
+      renderSummary();
+      break;
+    }
+
+    case "summary-toggle-red-sheet":
+      state.summaryUi.redSheetOn = !state.summaryUi.redSheetOn;
+      if (state.summaryUi.redSheetOn) {
+        state.summaryUi.revealedMaskIds.clear();
+      }
+      playTap();
+      renderSummary();
+      break;
+
+    case "summary-hide-all":
+      if (!state.summaryUi.redSheetOn) return;
+      state.summaryUi.revealedMaskIds.clear();
+      dom.summaryContainer?.querySelectorAll(".red-sheet-mask").forEach((btn) => {
+        btn.classList.remove("is-revealed");
+        btn.classList.add("is-hidden");
+        btn.setAttribute("aria-pressed", "false");
+      });
+      playTap();
+      break;
+
+    case "summary-show-all":
+      if (!state.summaryUi.redSheetOn) return;
+      dom.summaryContainer?.querySelectorAll(".red-sheet-mask").forEach((btn) => {
+        const maskId = btn.dataset.maskId;
+        if (maskId) state.summaryUi.revealedMaskIds.add(maskId);
+        btn.classList.remove("is-hidden");
+        btn.classList.add("is-revealed");
+        btn.setAttribute("aria-pressed", "true");
+      });
+      playTap();
+      break;
+
+    case "summary-toggle-bookmark-filter":
+      state.summaryUi.bookmarkedOnly = !state.summaryUi.bookmarkedOnly;
+      playTap();
+      renderSummary();
+      break;
+
+    case "summary-toggle-item-bookmark": {
+      const qId = actionEl.dataset.questionId;
+      if (!qId) return;
+      toggleQuestionBookmark(qId);
+      playTap();
+      renderSummary();
+      break;
+    }
+
+    case "toggle-red-mask": {
+      if (!state.summaryUi.redSheetOn) return;
+      const maskId = actionEl.dataset.maskId;
+      if (!maskId) return;
+      const isCurrentlyRevealed = state.summaryUi.revealedMaskIds.has(maskId);
+      if (isCurrentlyRevealed) {
+        state.summaryUi.revealedMaskIds.delete(maskId);
+      } else {
+        state.summaryUi.revealedMaskIds.add(maskId);
+      }
+      const nextRevealed = !isCurrentlyRevealed;
+      actionEl.classList.toggle("is-revealed", nextRevealed);
+      actionEl.classList.toggle("is-hidden", !nextRevealed);
+      actionEl.setAttribute("aria-pressed", nextRevealed ? "true" : "false");
+      playTap();
+      break;
+    }
+
     case "quit-quiz":
     case "go-home":
+      if (!confirmLeaveIfMock()) return;
       playTap();
       goHome();
       break;
@@ -560,7 +935,7 @@ document.addEventListener("click", (e) => {
       break;
 
     case "toggle-hint":
-      if (state.view !== "quiz") return;
+      if (state.view !== "quiz" || isMockInProgress()) return;
       state.quizUi.hintOpen = !state.quizUi.hintOpen;
       playTap();
       renderCurrentQuiz();
@@ -569,6 +944,7 @@ document.addEventListener("click", (e) => {
     case "pick-choice": {
       if (state.quizUi.gradeResult) return;
       state.quizUi.userAnswer = actionEl.dataset.choiceId;
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
       break;
@@ -580,6 +956,7 @@ document.addEventListener("click", (e) => {
       const prev = Array.isArray(state.quizUi.userAnswer) ? state.quizUi.userAnswer : [];
       const next = prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id];
       state.quizUi.userAnswer = next;
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
       break;
@@ -588,6 +965,7 @@ document.addEventListener("click", (e) => {
     case "pick-tf": {
       if (state.quizUi.gradeResult) return;
       state.quizUi.userAnswer = actionEl.dataset.tfValue === "true";
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
       break;
@@ -622,6 +1000,7 @@ document.addEventListener("click", (e) => {
       if (state.quizUi.gradeResult) return;
       const idx = state.quizUi.activeBlankIndex;
       state.quizUi.userAnswer = { ...(state.quizUi.userAnswer || {}), [idx]: "" };
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
       break;
@@ -685,6 +1064,7 @@ document.addEventListener("input", (e) => {
 
   if (target.id === "text-input-answer") {
     state.quizUi.userAnswer = target.value;
+    syncMockAnswerToSession();
     syncSubmitButtonOnly();
     return;
   }
@@ -696,6 +1076,7 @@ document.addEventListener("input", (e) => {
       ...(state.quizUi.userAnswer || {}),
       [blankIdx]: target.value,
     };
+    syncMockAnswerToSession();
     syncInlineBlankSlotPreview(blankIdx);
     syncSubmitButtonOnly();
   }
@@ -717,6 +1098,7 @@ document.addEventListener("focusin", (e) => {
 /* ヘッダー操作 */
 dom.btnHeaderHome.addEventListener("click", () => {
   if (!state.deckData) return;
+  if (!confirmLeaveIfMock()) return;
   playTap();
   goHome();
 });
@@ -736,6 +1118,7 @@ document.addEventListener("keydown", (e) => {
   const question = getCurrentQuestion();
   if (!question) return;
 
+  const isMock = isMockInProgress();
   const activeEl = document.activeElement;
   const isTypingField =
     activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement;
@@ -745,6 +1128,17 @@ document.addEventListener("keydown", (e) => {
     if (activeEl instanceof HTMLInputElement && activeEl.id === "question-memo-input") {
       e.preventDefault();
       activeEl.blur();
+      return;
+    }
+    if (isMock) {
+      e.preventDefault();
+      if (state.session.currentIndex + 1 < state.session.questions.length) {
+        playTap();
+        moveMockToIndex(state.session.currentIndex + 1);
+      } else {
+        playTap();
+        finishMockTest({ timedOut: false });
+      }
       return;
     }
     if (state.quizUi.gradeResult) {
@@ -762,6 +1156,21 @@ document.addEventListener("keydown", (e) => {
   // テキスト入力中は文字キーショートカットを無効化
   if (isTypingField) return;
 
+  if (isMock) {
+    if (e.key === "ArrowLeft" && state.session.currentIndex > 0) {
+      e.preventDefault();
+      playTap();
+      moveMockToIndex(state.session.currentIndex - 1);
+      return;
+    }
+    if (e.key === "ArrowRight" && state.session.currentIndex + 1 < state.session.questions.length) {
+      e.preventDefault();
+      playTap();
+      moveMockToIndex(state.session.currentIndex + 1);
+      return;
+    }
+  }
+
   const lowerKey = e.key.toLowerCase();
 
   if (lowerKey === "b") {
@@ -770,7 +1179,7 @@ document.addEventListener("keydown", (e) => {
     return;
   }
 
-  if (lowerKey === "h" && question.hint) {
+  if (!isMock && lowerKey === "h" && question.hint) {
     e.preventDefault();
     state.quizUi.hintOpen = !state.quizUi.hintOpen;
     playTap();
@@ -794,6 +1203,7 @@ document.addEventListener("keydown", (e) => {
           ? prev.filter((item) => item !== pickedId)
           : [...prev, pickedId];
       }
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
     }
@@ -804,11 +1214,13 @@ document.addEventListener("keydown", (e) => {
     if (lowerKey === "o" || e.key === "1") {
       e.preventDefault();
       state.quizUi.userAnswer = true;
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
     } else if (lowerKey === "x" || e.key === "2") {
       e.preventDefault();
       state.quizUi.userAnswer = false;
+      syncMockAnswerToSession();
       playTap();
       renderCurrentQuiz();
     }
