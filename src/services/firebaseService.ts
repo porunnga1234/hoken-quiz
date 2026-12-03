@@ -4,10 +4,12 @@ import {
   get,
   getDatabase,
   limitToLast,
+  onDisconnect,
   onValue,
   push,
   query,
   ref,
+  remove,
   runTransaction,
   set,
   type Database,
@@ -322,6 +324,8 @@ export async function createBattleRoom(params: {
       };
 
       await withTimeout(set(roomRef, room), 8000, 'ルーム作成');
+      // Auto-remove waiting room if host closes tab or disconnects
+      void onDisconnect(roomRef).remove();
       return { roomCode, uid };
     }
   } catch (err) {
@@ -329,6 +333,29 @@ export async function createBattleRoom(params: {
   }
 
   throw new Error('ルームコードの作成に失敗しました。もう一度お試しください。');
+}
+
+export async function deleteBattleRoom(roomCode: string): Promise<void> {
+  if (!roomCode || roomCode === 'CPU-SIM') return;
+  try {
+    const db = ensureDatabase();
+    const roomRef = ref(db, `battle_rooms/${roomCode}`);
+    await onDisconnect(roomRef).cancel().catch(() => {});
+    await remove(roomRef);
+    await remove(ref(db, `battle_rooms/__chat__/${roomCode}`)).catch(() => {});
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export async function cancelRoomOnDisconnect(roomCode: string): Promise<void> {
+  if (!roomCode || roomCode === 'CPU-SIM') return;
+  try {
+    const db = ensureDatabase();
+    await onDisconnect(ref(db, `battle_rooms/${roomCode}`)).cancel();
+  } catch {
+    // ignore
+  }
 }
 
 export async function joinBattleRoom(params: {

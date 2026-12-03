@@ -10,12 +10,16 @@ import {
   PlusCircle,
   SlidersHorizontal,
   Swords,
+  Trash2,
   Users,
 } from 'lucide-react';
 import { QUESTIONS, UNITS } from '../data/questions';
 import {
+  cancelRoomOnDisconnect,
   createBattleRoom,
+  deleteBattleRoom,
   forceAdvanceBattleQuestion,
+  getOrCreateClientUid,
   joinBattleRoom,
   subscribeBattleRoom,
   subscribePublicRooms,
@@ -118,13 +122,16 @@ export function BattleView({
       activeRoomCode,
       (updated) => {
         setRoom(updated);
+        if (updated && updated.status === 'playing' && updated.hostUid === myUid) {
+          void cancelRoomOnDisconnect(activeRoomCode);
+        }
       },
       (err) => {
         setErrorMsg(`通信エラー: ${err.message}`);
       }
     );
     return () => unsub();
-  }, [activeRoomCode, isCpuMatch]);
+  }, [activeRoomCode, isCpuMatch, myUid]);
 
   useEffect(() => {
     if (!room || room.status !== 'playing') return;
@@ -372,7 +379,10 @@ export function BattleView({
     }
   };
 
-  const handleLeaveRoom = () => {
+  const handleLeaveRoom = async () => {
+    if (!isCpuMatch && room && room.status === 'waiting' && activeRoomCode) {
+      await deleteBattleRoom(activeRoomCode);
+    }
     setActiveRoomCode(null);
     setRoom(null);
     setIsCpuMatch(false);
@@ -1079,15 +1089,27 @@ export function BattleView({
                           {r.questionIds.length}問・{r.timeLimitSec}秒
                         </div>
                       </div>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={loadingAction !== null}
-                        onClick={() => handleJoinRoom(r.roomCode)}
-                      >
-                        <Swords size={14} />
-                        <span>対戦する</span>
-                      </button>
+                      <div style={{ display: 'flex', gap: '0.4rem' }}>
+                        {r.hostUid === getOrCreateClientUid() && (
+                          <button
+                            type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={() => void deleteBattleRoom(r.roomCode)}
+                            title="この部屋を削除"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={loadingAction !== null}
+                          onClick={() => handleJoinRoom(r.roomCode)}
+                        >
+                          <Swords size={14} />
+                          <span>対戦する</span>
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
