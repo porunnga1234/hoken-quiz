@@ -511,3 +511,329 @@ export function computeProgressSummary(questions, progressMap, now = new Date())
   };
 }
 
+/* ================================
+   Phase 3: 模擬テスト・赤シート暗記
+   ================================ */
+
+export const MOCK_SCOPE_OPTIONS = [
+  { value: "all", label: "全範囲" },
+  { value: "ch3", label: "第3章のみ" },
+  { value: "ch4", label: "第4章のみ" },
+];
+
+export const MOCK_COUNT_OPTIONS = [10, 20, 30];
+
+export const MOCK_TIME_MINUTES_OPTIONS = [10, 15, 20];
+
+/**
+ * 問題形式に応じた空の解答初期値を返す
+ * @param {object} question
+ */
+export function createEmptyAnswer(question) {
+  if (!question) return null;
+  if (question.type === "multi_blank") return {};
+  if (question.type === "multi_select") return [];
+  if (question.type === "text_input") return "";
+  return null;
+}
+
+/**
+ * 模擬テストの出題範囲に一致する候補問題を抽出する
+ * @param {object[]} questions
+ * @param {"all" | "ch3" | "ch4"} scope
+ * @returns {object[]}
+ */
+export function getMockCandidateQuestions(questions, scope = "all") {
+  const list = Array.isArray(questions) ? questions : [];
+  if (scope === "ch3") {
+    return list.filter((q) => String(q.unitId || "").startsWith("ch3_"));
+  }
+  if (scope === "ch4") {
+    return list.filter((q) => String(q.unitId || "").startsWith("ch4_"));
+  }
+  return [...list];
+}
+
+/**
+ * 模擬テストセッションを生成する
+ * @param {object[]} allQuestions
+ * @param {{ scope?: "all" | "ch3" | "ch4", count?: number, timeMinutes?: number }} options
+ */
+export function createMockSession(
+  allQuestions,
+  { scope = "all", count = 20, timeMinutes = 15 } = {}
+) {
+  const candidates = getMockCandidateQuestions(allQuestions, scope);
+  const shuffled = shuffleArray(candidates);
+  const limit = Math.min(Number(count) || 20, shuffled.length);
+  const selected = shuffled.slice(0, limit);
+  const timeLimitSec = Math.max(60, Math.round((Number(timeMinutes) || 15) * 60));
+
+  return {
+    mode: "mock",
+    scope,
+    requestedCount: Number(count) || 20,
+    timeMinutes: Number(timeMinutes) || 15,
+    timeLimitSec,
+    remainingSec: timeLimitSec,
+    timedOut: false,
+    questions: selected,
+    answers: selected.map((q) => createEmptyAnswer(q)),
+    currentIndex: 0,
+    startedAt: Date.now(),
+    finishedAt: null,
+    records: [],
+  };
+}
+
+/**
+ * 正答率（0〜100）から模擬テスト評価ランク（S/A/B/C）を返す
+ * @param {number} accuracy
+ * @returns {"S" | "A" | "B" | "C"}
+ */
+export function calculateMockRank(accuracy) {
+  if (accuracy >= 90) return "S";
+  if (accuracy >= 80) return "A";
+  if (accuracy >= 60) return "B";
+  return "C";
+}
+
+/**
+ * ユーザーの解答を表示用テキストに整形する（模擬テスト結果の振り返り用）
+ * @param {object} question
+ * @param {any} userAnswer
+ * @param {boolean} skipped
+ * @returns {string}
+ */
+export function formatUserAnswerDisplay(question, userAnswer, skipped = false) {
+  if (skipped) return "未回答";
+  if (!question) return "";
+
+  switch (question.type) {
+    case "choice": {
+      const picked = (question.choices || []).find((c) => c.id === userAnswer);
+      return picked ? `${picked.id.toUpperCase()}. ${picked.text}` : "未回答";
+    }
+    case "multi_blank": {
+      const parts = (question.blanks || []).map((b) => {
+        const val = String(userAnswer?.[b.index] ?? "").trim();
+        return `${b.label || `空欄${b.index + 1}`}: ${val || "未入力"}`;
+      });
+      return parts.join(" ／ ");
+    }
+    case "true_false":
+      if (userAnswer === true) return "○（正しい）";
+      if (userAnswer === false) return "×（誤り）";
+      return "未回答";
+    case "text_input": {
+      const val = String(userAnswer ?? "").trim();
+      return val || "未回答";
+    }
+    case "multi_select": {
+      const selectedSet = new Set(Array.isArray(userAnswer) ? userAnswer : []);
+      if (selectedSet.size === 0) return "未回答";
+      return (question.choices || [])
+        .filter((c) => selectedSet.has(c.id))
+        .map((c) => `${c.id.toUpperCase()}. ${c.text}`)
+        .join(" ／ ");
+    }
+    default:
+      return String(userAnswer ?? "");
+  }
+}
+
+/**
+ * 模擬テストセッションを一括採点し、総合スコア・単元別内訳・復習対象を返す
+ * @param {object} session
+ * @param {Map<string, object>} unitsMap
+ * @param {{ timedOut?: boolean, nowMs?: number }} [options]
+ */
+export function gradeMockSession(session, unitsMap, { timedOut = false, nowMs = Date.now() } = {}) {
+  const questions = session.questions || [];
+  const answers = session.answers || [];
+  const records = [];
+  let answeredCount = 0;
+
+  const unitMapAcc = new Map();
+
+  for (let i = 0; i < questions.length; i += 1) {
+    const q = questions[i];
+    const ans = answers[i];
+    const ready = isAnswerReady(q, ans);
+    if (ready) answeredCount += 1;
+
+    const result = gradeQuestion(q, ans, { skipped: !ready });
+    const record = {
+      question: q,
+      result,
+      confidence: result.isCorrect ? "confident" : "unsure",
+      userDisplay: formatUserAnswerDisplay(q, ans, !ready),
+    };
+    records.push(record);
+
+    const unitId = q.unitId || "unknown";
+    if (!unitMapAcc.has(unitId)) {
+      const unitObj = unitsMap?.get(unitId);
+      unitMapAcc.set(unitId, {
+        unitId,
+        unitName: unitObj ? unitObj.name || unitObj.title || unitId : unitId,
+        total: 0,
+        correctCount: 0,
+      });
+    }
+    const bucket = unitMapAcc.get(unitId);
+    bucket.total += 1;
+    if (result.isCorrect) bucket.correctCount += 1;
+  }
+
+  const total = questions.length;
+  const correctCount = records.filter((r) => r.result.isCorrect).length;
+  const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
+  const rank = calculateMockRank(accuracy);
+
+  const rawElapsedSec = Math.max(1, Math.round((nowMs - session.startedAt) / 1000));
+  const elapsedSec = timedOut
+    ? session.timeLimitSec
+    : Math.min(session.timeLimitSec, rawElapsedSec);
+
+  const unitBreakdown = [...unitMapAcc.values()].map((u) => ({
+    ...u,
+    accuracy: u.total > 0 ? Math.round((u.correctCount / u.total) * 100) : 0,
+  }));
+
+  const wrongQuestions = records.filter((r) => !r.result.isCorrect).map((r) => r.question);
+
+  session.finishedAt = nowMs;
+  session.timedOut = Boolean(timedOut);
+  session.records = records;
+
+  return {
+    isMock: true,
+    scope: session.scope,
+    timeLimitSec: session.timeLimitSec,
+    timedOut: Boolean(timedOut),
+    total,
+    answeredCount,
+    correctCount,
+    unsureCount: 0,
+    accuracy,
+    rank,
+    elapsedSec,
+    unitBreakdown,
+    records,
+    wrongQuestions,
+    retryTargetQuestions: wrongQuestions,
+  };
+}
+
+/**
+ * 既存の questions データから赤シート暗記用の単元別重要ポイント一覧を自動生成する
+ * @param {object} deckData
+ * @param {Record<string, object>} progressMap
+ * @param {{ unitId?: string, bookmarkedOnly?: boolean }} [options]
+ */
+export function buildRedSheetUnitData(
+  deckData,
+  progressMap = {},
+  { unitId = "all", bookmarkedOnly = false } = {}
+) {
+  const units = deckData?.units || [];
+  const questions = deckData?.questions || [];
+  const unitsMap = new Map(units.map((u) => [u.id, u]));
+
+  const filteredQuestions = questions.filter((q) => {
+    if (unitId !== "all" && q.unitId !== unitId) return false;
+    if (bookmarkedOnly && !progressMap?.[q.id]?.bookmarked) return false;
+    return true;
+  });
+
+  const groupMap = new Map();
+
+  for (const q of filteredQuestions) {
+    const uid = q.unitId || "other";
+    if (!groupMap.has(uid)) {
+      const unitObj = unitsMap.get(uid);
+      groupMap.set(uid, {
+        unitId: uid,
+        unitName: unitObj ? unitObj.name || unitObj.title || uid : uid,
+        unitPages: unitObj?.pages || "",
+        items: [],
+        tables: [],
+      });
+    }
+    const group = groupMap.get(uid);
+    const progress = progressMap?.[q.id] || {};
+
+    let answerItems = [];
+    if (q.type === "choice") {
+      const correctChoice = (q.choices || []).find((c) => c.id === q.answer);
+      answerItems = [correctChoice ? correctChoice.text : String(q.answer ?? "")];
+    } else if (q.type === "multi_select") {
+      const correctSet = new Set(q.answer || []);
+      answerItems = (q.choices || [])
+        .filter((c) => correctSet.has(c.id))
+        .map((c) => c.text);
+    } else if (q.type === "true_false") {
+      answerItems = [q.answer ? "○（正しい）" : "×（誤り）"];
+    } else if (q.type === "text_input") {
+      answerItems = [
+        q.displayAnswer || (Array.isArray(q.acceptedAnswers) && q.acceptedAnswers[0]) || "",
+      ];
+    } else if (q.type === "multi_blank") {
+      answerItems = (q.blanks || []).map((b) => b.displayAnswer || "");
+    }
+
+    group.items.push({
+      questionId: q.id,
+      type: q.type,
+      source: q.source || q.sourceRef || "",
+      tags: Array.isArray(q.tags) ? q.tags : [],
+      bookmarked: Boolean(progress.bookmarked),
+      memo: progress.memo || "",
+      prompt: q.prompt || "",
+      blanks: q.blanks || [],
+      answerItems,
+      explanation: q.explanation || "",
+      hasTable: Boolean(
+        q.referenceTable &&
+          Array.isArray(q.referenceTable.headers) &&
+          Array.isArray(q.referenceTable.rows)
+      ),
+    });
+
+    if (
+      q.referenceTable &&
+      Array.isArray(q.referenceTable.headers) &&
+      Array.isArray(q.referenceTable.rows)
+    ) {
+      group.tables.push({
+        questionId: q.id,
+        source: q.source || q.sourceRef || "",
+        caption: q.referenceTable.caption || "",
+        headers: q.referenceTable.headers,
+        rows: q.referenceTable.rows,
+        bookmarked: Boolean(progress.bookmarked),
+      });
+    }
+  }
+
+  // deckData.units の定義順を保つ
+  const orderedGroups = [];
+  for (const unit of units) {
+    if (groupMap.has(unit.id)) {
+      orderedGroups.push(groupMap.get(unit.id));
+      groupMap.delete(unit.id);
+    }
+  }
+  for (const leftover of groupMap.values()) {
+    orderedGroups.push(leftover);
+  }
+
+  return {
+    groups: orderedGroups,
+    totalItems: filteredQuestions.length,
+    totalTables: orderedGroups.reduce((sum, g) => sum + g.tables.length, 0),
+  };
+}
+
+

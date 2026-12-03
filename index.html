@@ -54,7 +54,39 @@
       <section id="view-result" class="view" hidden aria-labelledby="result-heading">
         <div id="result-container"></div>
       </section>
+
+      <!-- 模擬テスト設定画面ビュー -->
+      <section id="view-mock-setup" class="view" hidden aria-labelledby="mock-setup-heading">
+        <div id="mock-setup-container"></div>
+      </section>
+
+      <!-- 赤シート暗記ビュー -->
+      <section id="view-summary" class="view" hidden aria-labelledby="summary-heading">
+        <div id="summary-container"></div>
+      </section>
     </main>
+
+    <!-- 下部ナビゲーション（スマホ片手操作用） -->
+    <nav class="bottom-nav" id="bottom-nav" aria-label="メインナビゲーション" hidden>
+      <div class="bottom-nav-inner">
+        <button type="button" class="bottom-nav-btn" data-action="go-home" data-nav-view="home">
+          <span class="bottom-nav-icon" aria-hidden="true">🏠</span>
+          <span class="bottom-nav-label">ホーム</span>
+        </button>
+        <button type="button" class="bottom-nav-btn" data-action="open-setup" data-nav-view="setup">
+          <span class="bottom-nav-icon" aria-hidden="true">🎯</span>
+          <span class="bottom-nav-label">条件演習</span>
+        </button>
+        <button type="button" class="bottom-nav-btn" data-action="open-mock-setup" data-nav-view="mock-setup">
+          <span class="bottom-nav-icon" aria-hidden="true">⏱</span>
+          <span class="bottom-nav-label">模擬テスト</span>
+        </button>
+        <button type="button" class="bottom-nav-btn" data-action="open-summary" data-nav-view="summary">
+          <span class="bottom-nav-icon" aria-hidden="true">🟥</span>
+          <span class="bottom-nav-label">赤シート</span>
+        </button>
+      </div>
+    </nav>
   </div>
 
   <script type="module" src="./js/app.js"></script>

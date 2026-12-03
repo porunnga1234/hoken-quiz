@@ -3,9 +3,14 @@
  */
 
 import {
+  MOCK_COUNT_OPTIONS,
+  MOCK_SCOPE_OPTIONS,
+  MOCK_TIME_MINUTES_OPTIONS,
   SPECIAL_TRAININGS,
   SPECIAL_TRAINING_TAGS,
+  buildRedSheetUnitData,
   computeProgressSummary,
+  isAnswerReady,
 } from "./quizEngine.js";
 
 const TYPE_LABELS = {
@@ -52,6 +57,13 @@ export function formatDuration(seconds) {
   const rem = sec % 60;
   if (mins === 0) return `${rem}秒`;
   return `${mins}分${rem}秒`;
+}
+
+export function formatTimer(seconds) {
+  const sec = Math.max(0, Math.floor(seconds));
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
 }
 
 function getStatusNextReviewText(progressEntry) {
@@ -229,6 +241,32 @@ export function renderHomeView(
 
       <div class="review-action-wrap">
         ${reviewActionHtml}
+      </div>
+
+      <div class="phase3-quick-actions">
+        <button
+          type="button"
+          class="btn btn-mock"
+          id="btn-open-mock-setup"
+          data-action="open-mock-setup"
+          ${questions.length === 0 ? "disabled" : ""}
+        >
+          ⏱ 本番模擬テスト
+          ${
+            stats?.mockHistory?.length > 0
+              ? `<span class="btn-count-pill">前回 ${stats.mockHistory[0].score}/${stats.mockHistory[0].total}</span>`
+              : ""
+          }
+        </button>
+        <button
+          type="button"
+          class="btn btn-redsheet"
+          id="btn-open-summary"
+          data-action="open-summary"
+          ${questions.length === 0 ? "disabled" : ""}
+        >
+          🟥 赤シート暗記まとめ
+        </button>
       </div>
 
       <div class="start-actions">
@@ -1027,18 +1065,19 @@ function renderExplanationHtml(question, quizUiState, questionProgress, isLastQu
 }
 
 /**
- * クイズプレイ画面を描画する
+ * クイズプレイ画面を描画する（通常演習 / 本番模擬テスト両対応）
  */
 export function renderQuizView(
   container,
   { session, unitsMap, quizUiState, canSubmit, questionProgress }
 ) {
+  const isMock = session.mode === "mock";
   const total = session.questions.length;
   const currentNum = session.currentIndex + 1;
   const progressPct = total > 0 ? Math.round((currentNum / total) * 100) : 0;
   const question = session.questions[session.currentIndex];
   const isLastQuestion = currentNum >= total;
-  const isAnswered = Boolean(quizUiState.gradeResult);
+  const isAnswered = !isMock && Boolean(quizUiState.gradeResult);
 
   const unitObj = unitsMap.get(question.unitId);
   const unitLabel = unitObj ? unitObj.name || unitObj.title : question.unitId;
@@ -1052,7 +1091,7 @@ export function renderQuizView(
   const isBookmarked = Boolean(questionProgress?.bookmarked);
 
   const tagsHtml =
-    Array.isArray(question.tags) && question.tags.length > 0
+    !isMock && Array.isArray(question.tags) && question.tags.length > 0
       ? `
         <div class="tag-row">
           ${question.tags.map((tag) => `<span class="tag-pill">#${escapeHtml(tag)}</span>`).join("")}
@@ -1065,28 +1104,138 @@ export function renderQuizView(
       ? renderMultiBlankPromptHtml(question, quizUiState)
       : escapeHtml(question.prompt || "");
 
-  const hintHtml = question.hint
-    ? `
-      <div class="hint-wrapper">
+  const hintHtml =
+    !isMock && question.hint
+      ? `
+        <div class="hint-wrapper">
+          <button
+            type="button"
+            class="hint-toggle-btn"
+            data-action="toggle-hint"
+            aria-expanded="${quizUiState.hintOpen ? "true" : "false"}"
+          >
+            💡 ${quizUiState.hintOpen ? "ヒントを隠す（H）" : "ヒントを見る（H）"}
+          </button>
+          ${
+            quizUiState.hintOpen
+              ? `<div class="hint-content">${escapeHtml(question.hint)}</div>`
+              : ""
+          }
+        </div>
+      `
+      : "";
+
+  let mockTimerHtml = "";
+  let mockPaletteHtml = "";
+  let answeredCount = 0;
+
+  if (isMock) {
+    const remainingSec = Math.max(0, Number(session.remainingSec ?? session.timeLimitSec ?? 0));
+    const timerClass =
+      remainingSec <= 10 ? "is-danger" : remainingSec <= 60 ? "is-warning" : "";
+
+    mockTimerHtml = `
+      <span
+        class="mock-timer ${timerClass}"
+        id="mock-timer-display"
+        aria-live="off"
+        title="残り時間"
+      >
+        ⏱ ${formatTimer(remainingSec)}
+      </span>
+    `;
+
+    const paletteButtons = session.questions
+      .map((q, idx) => {
+        const ready = isAnswerReady(q, session.answers?.[idx]);
+        if (ready) answeredCount += 1;
+        const isCurrent = idx === session.currentIndex;
+        const cls = [
+          "mock-palette-btn",
+          isCurrent ? "is-current" : "",
+          ready ? "is-answered" : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        return `
+          <button
+            type="button"
+            class="${cls}"
+            data-action="mock-jump"
+            data-index="${idx}"
+            aria-label="第${idx + 1}問${ready ? "（回答済み）" : "（未回答）"}"
+            aria-current="${isCurrent ? "step" : "false"}"
+          >
+            ${idx + 1}
+          </button>
+        `;
+      })
+      .join("");
+
+    mockPaletteHtml = `
+      <div class="mock-palette-bar" aria-label="問題ナビゲーション">
+        <div class="mock-palette-meta">
+          <span class="mock-mode-pill">本番模擬テスト</span>
+          <span class="mock-answered-count">回答済み: <strong>${answeredCount} / ${total}</strong></span>
+        </div>
+        <div class="mock-palette-list">
+          ${paletteButtons}
+        </div>
+      </div>
+    `;
+  }
+
+  let actionsHtml = "";
+  if (isMock) {
+    actionsHtml = `
+      <div class="mock-nav-actions">
         <button
           type="button"
-          class="hint-toggle-btn"
-          data-action="toggle-hint"
-          aria-expanded="${quizUiState.hintOpen ? "true" : "false"}"
+          class="btn btn-secondary"
+          id="btn-mock-prev"
+          data-action="mock-prev"
+          ${session.currentIndex <= 0 ? "disabled" : ""}
         >
-          💡 ${quizUiState.hintOpen ? "ヒントを隠す（H）" : "ヒントを見る（H）"}
+          ← 前の問題
         </button>
         ${
-          quizUiState.hintOpen
-            ? `<div class="hint-content">${escapeHtml(question.hint)}</div>`
-            : ""
+          isLastQuestion
+            ? `
+              <button
+                type="button"
+                class="btn btn-mock"
+                id="btn-mock-finish"
+                data-action="mock-finish"
+              >
+                提出して採点する
+              </button>
+            `
+            : `
+              <button
+                type="button"
+                class="btn btn-primary"
+                id="btn-mock-next"
+                data-action="mock-next"
+              >
+                次の問題へ →
+              </button>
+            `
         }
       </div>
-    `
-    : "";
-
-  const actionsHtml = !isAnswered
-    ? `
+      ${
+        !isLastQuestion
+          ? `
+            <div class="mock-early-finish-row">
+              <button type="button" class="btn-text-link" data-action="mock-finish">
+                回答を終了して採点へ進む（現在 ${answeredCount}/${total}問 回答済み）
+              </button>
+            </div>
+          `
+          : ""
+      }
+    `;
+  } else if (!isAnswered) {
+    actionsHtml = `
       <div class="quiz-actions">
         <button
           type="button"
@@ -1106,14 +1255,14 @@ export function renderQuizView(
           わからない（解説を見る）
         </button>
       </div>
-    `
-    : "";
+    `;
+  }
 
   container.innerHTML = `
     <div class="quiz-topbar">
       <div class="quiz-topbar-row">
         <span class="quiz-progress-label">${currentNum} / ${total}</span>
-        <span class="quiz-unit-label">${escapeHtml(unitLabel)}</span>
+        ${isMock ? mockTimerHtml : `<span class="quiz-unit-label">${escapeHtml(unitLabel)}</span>`}
         <div class="quiz-topbar-actions">
           <button
             type="button"
@@ -1133,12 +1282,15 @@ export function renderQuizView(
       </div>
     </div>
 
+    ${mockPaletteHtml}
+
     <article class="question-card">
       <div class="question-badges">
         <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
-        <span class="badge ${statusMeta.className}">${escapeHtml(statusMeta.label)}</span>
+        ${!isMock ? `<span class="badge ${statusMeta.className}">${escapeHtml(statusMeta.label)}</span>` : ""}
         <span class="badge ${diffClass}">難易度: ${escapeHtml(diffLabel)}</span>
-        ${sourceText ? `<span class="badge badge-source">出典: ${escapeHtml(sourceText)}</span>` : ""}
+        ${isMock ? `<span class="badge badge-source">${escapeHtml(unitLabel)}</span>` : ""}
+        ${!isMock && sourceText ? `<span class="badge badge-source">出典: ${escapeHtml(sourceText)}</span>` : ""}
       </div>
       ${tagsHtml}
       <div class="question-prompt" id="question-prompt">${promptInnerHtml}</div>
@@ -1147,21 +1299,22 @@ export function renderQuizView(
       ${actionsHtml}
     </article>
 
-    ${renderExplanationHtml(question, quizUiState, questionProgress, isLastQuestion)}
+    ${!isMock ? renderExplanationHtml(question, quizUiState, questionProgress, isLastQuestion) : ""}
   `;
 }
 
 /**
- * 結果画面を描画する（Phase 2: 間違い＆△解き直し・メモ＆★表示）
+ * 結果画面を描画する（通常演習 / 本番模擬テスト両対応）
  */
 export function renderResultView(container, summary, progressMap = {}) {
+  const isMock = Boolean(summary.isMock);
   const retryCount = summary.retryTargetQuestions?.length || 0;
 
   const reviewItemsHtml = summary.records
     .map((rec, idx) => {
       const q = rec.question;
       const r = rec.result;
-      const isUnsure = r.isCorrect && rec.confidence === "unsure";
+      const isUnsure = !isMock && r.isCorrect && rec.confidence === "unsure";
       const progress = progressMap[q.id];
       const sourceText = q.source || q.sourceRef || "";
       const promptPreview = String(q.prompt || "")
@@ -1171,7 +1324,31 @@ export function renderResultView(container, summary, progressMap = {}) {
 
       const markClass = !r.isCorrect ? "is-wrong" : isUnsure ? "is-unsure" : "is-correct";
       const markSymbol = !r.isCorrect ? "×" : isUnsure ? "△" : "○";
-      const bookmarkMark = progress?.bookmarked ? `<span class="review-star" title="ブックマーク済み">★</span>` : "";
+      const bookmarkMark = progress?.bookmarked
+        ? `<span class="review-star" title="ブックマーク済み">★</span>`
+        : "";
+
+      let choiceExpHtml = "";
+      if (isMock && q.choiceExplanations && Array.isArray(q.choices)) {
+        const correctIds = new Set(Array.isArray(q.answer) ? q.answer : [q.answer]);
+        const items = q.choices
+          .filter((c) => q.choiceExplanations[c.id])
+          .map(
+            (c) => `
+              <div class="choice-exp-item ${correctIds.has(c.id) ? "is-correct-choice" : ""}">
+                <div class="choice-exp-head">${escapeHtml(c.id.toUpperCase())}. ${escapeHtml(c.text)}</div>
+                <div>${escapeHtml(q.choiceExplanations[c.id])}</div>
+              </div>
+            `
+          )
+          .join("");
+        if (items) {
+          choiceExpHtml = `
+            <div class="exp-section-title">選択肢ごとの解説</div>
+            <div class="choice-exp-list">${items}</div>
+          `;
+        }
+      }
 
       return `
         <details class="review-accordion">
@@ -1189,10 +1366,21 @@ export function renderResultView(container, summary, progressMap = {}) {
             </span>
           </summary>
           <div class="review-detail-body">
+            ${
+              isMock
+                ? `
+                  <div class="exp-section-title">あなたの解答</div>
+                  <div class="review-user-answer ${r.isCorrect ? "is-correct" : "is-wrong"}">
+                    ${escapeHtml(rec.userDisplay || "未回答")}
+                  </div>
+                `
+                : ""
+            }
             <div class="exp-section-title">模範解答</div>
             <div style="font-weight:700;margin-bottom:0.5rem;">${escapeHtml(r.correctDisplay)}</div>
             <div class="exp-section-title">解説</div>
             <p class="exp-body">${escapeHtml(q.explanation || "")}</p>
+            ${choiceExpHtml}
             ${
               progress?.memo
                 ? `
@@ -1218,46 +1406,144 @@ export function renderResultView(container, summary, progressMap = {}) {
             data-action="retry-weak"
             id="btn-retry-weak"
           >
-            🔁 間違えた・△問題だけ今すぐ解き直す
+            ${
+              isMock
+                ? "🔁 間違えた問題だけ演習モードで復習する"
+                : "🔁 間違えた・△問題だけ今すぐ解き直す"
+            }
             <span class="btn-count-pill">${retryCount}問</span>
           </button>
         </div>
       `
       : `
         <div class="empty-inline-box is-success" id="result-no-weak-fallback">
-          <div class="empty-inline-title">✨ 間違い・自信なし（△）の問題は0件です！</div>
+          <div class="empty-inline-title">
+            ${isMock ? "🎉 全問正解です！素晴らしい！" : "✨ 間違い・自信なし（△）の問題は0件です！"}
+          </div>
           <p class="empty-inline-desc">
-            今回のセッションは全問自信を持って正解できました。この調子で他の単元や特訓も進めましょう。
+            ${
+              isMock
+                ? "本番模擬テストで満点を達成しました。他の範囲や赤シートまとめも活用して定着させましょう。"
+                : "今回のセッションは全問自信を持って正解できました。この調子で他の単元や特訓も進めましょう。"
+            }
           </p>
         </div>
       `;
 
+  const unitBreakdownHtml =
+    isMock && Array.isArray(summary.unitBreakdown) && summary.unitBreakdown.length > 0
+      ? `
+        <section class="unit-breakdown-card" aria-label="単元別の正答率内訳">
+          <h2 class="unit-breakdown-heading">単元別の正答率内訳</h2>
+          <div class="unit-breakdown-list">
+            ${summary.unitBreakdown
+              .map(
+                (u) => `
+                  <div class="unit-breakdown-row">
+                    <div class="unit-breakdown-top">
+                      <span class="unit-breakdown-name">${escapeHtml(u.unitName)}</span>
+                      <span class="unit-breakdown-score">
+                        <strong>${u.correctCount} / ${u.total}</strong>（${u.accuracy}%）
+                      </span>
+                    </div>
+                    <div class="progress-track progress-track-sm">
+                      <div
+                        class="progress-fill ${u.accuracy < 60 ? "is-low" : ""}"
+                        style="width: ${u.accuracy}%;"
+                      ></div>
+                    </div>
+                  </div>
+                `
+              )
+              .join("")}
+          </div>
+        </section>
+      `
+      : "";
+
+  const mockRankHtml = isMock
+    ? `
+      <div class="mock-rank-wrap">
+        <span class="mock-rank-badge rank-${escapeHtml(summary.rank || "C")}">
+          ランク ${escapeHtml(summary.rank || "C")}
+        </span>
+      </div>
+    `
+    : "";
+
+  const mockTimedOutBanner =
+    isMock && summary.timedOut
+      ? `
+        <div class="notice-banner notice-warn" role="status" style="margin-bottom:0.85rem;text-align:left;">
+          <div class="notice-body">
+            <strong>⏰ 時間切れで自動採点されました。</strong> 未回答の問題は不正解として採点されています。
+          </div>
+        </div>
+      `
+      : "";
+
   container.innerHTML = `
     <div class="result-summary-card">
-      <span class="subject-eyebrow">演習完了</span>
-      <h1 class="hero-title" id="result-heading">セッション結果</h1>
+      <span class="subject-eyebrow">${isMock ? "本番模擬テスト 完了" : "演習完了"}</span>
+      <h1 class="hero-title" id="result-heading">${isMock ? "模擬テスト結果" : "セッション結果"}</h1>
+      ${mockTimedOutBanner}
+      ${mockRankHtml}
       <div class="result-score-big">${summary.correctCount} / ${summary.total} 問正解</div>
       <div class="result-stats-row">
         <span>正答率: <strong>${summary.accuracy}%</strong></span>
         ${
-          summary.unsureCount > 0
+          isMock
+            ? `<span>回答数: <strong>${summary.answeredCount} / ${summary.total}問</strong></span>`
+            : summary.unsureCount > 0
             ? `<span>自信なし（△）: <strong>${summary.unsureCount}問</strong></span>`
             : ""
         }
-        <span>所要時間: <strong>${escapeHtml(formatDuration(summary.elapsedSec))}</strong></span>
+        <span>
+          所要時間: <strong>${escapeHtml(formatDuration(summary.elapsedSec))}</strong>${
+            isMock && summary.timeLimitSec
+              ? ` / ${escapeHtml(formatDuration(summary.timeLimitSec))}`
+              : ""
+          }
+        </span>
       </div>
 
       ${retryWeakHtml}
 
       <div class="start-actions">
-        <button type="button" class="btn btn-secondary" data-action="retry-session" id="btn-retry-session">
-          同じ問題をもう一度解く
-        </button>
-        <button type="button" class="btn btn-secondary" data-action="go-home" id="btn-result-home">
-          ホームへ戻る
-        </button>
+        ${
+          isMock
+            ? `
+              <button type="button" class="btn btn-secondary" data-action="retry-mock" id="btn-retry-mock">
+                同じ設定で再挑戦
+              </button>
+              <button type="button" class="btn btn-secondary" data-action="open-mock-setup" id="btn-result-mock-setup">
+                条件を変えて模擬テスト
+              </button>
+            `
+            : `
+              <button type="button" class="btn btn-secondary" data-action="retry-session" id="btn-retry-session">
+                同じ問題をもう一度解く
+              </button>
+              <button type="button" class="btn btn-secondary" data-action="go-home" id="btn-result-home">
+                ホームへ戻る
+              </button>
+            `
+        }
       </div>
+      ${
+        isMock
+          ? `
+            <div class="quick-sub-action">
+              <button type="button" class="btn-text-link" data-action="go-home" id="btn-result-home">
+                ホームへ戻る →
+              </button>
+            </div>
+          `
+          : ""
+      }
     </div>
+
+    ${unitBreakdownHtml}
 
     <h2 class="section-heading">問題ごとの振り返り（タップで解説を表示）</h2>
     <div class="result-review-list">
@@ -1265,3 +1551,524 @@ export function renderResultView(container, summary, progressMap = {}) {
     </div>
   `;
 }
+
+/**
+ * 本番模擬テスト設定画面を描画する（Phase 3）
+ */
+export function renderMockSetupView(
+  container,
+  { mockSetup, candidateCount, mockHistory = [] }
+) {
+  const actualCount = Math.min(candidateCount, mockSetup.count);
+  const scopeLabel =
+    MOCK_SCOPE_OPTIONS.find((o) => o.value === mockSetup.scope)?.label || "全範囲";
+
+  const scopeChipsHtml = MOCK_SCOPE_OPTIONS.map(
+    (opt) => `
+      <button
+        type="button"
+        class="filter-chip ${mockSetup.scope === opt.value ? "is-active" : ""}"
+        data-action="mock-set-option"
+        data-field="scope"
+        data-value="${opt.value}"
+        aria-pressed="${mockSetup.scope === opt.value ? "true" : "false"}"
+      >
+        ${escapeHtml(opt.label)}
+      </button>
+    `
+  ).join("");
+
+  const countChipsHtml = MOCK_COUNT_OPTIONS.map(
+    (num) => `
+      <button
+        type="button"
+        class="filter-chip ${mockSetup.count === num ? "is-active" : ""}"
+        data-action="mock-set-option"
+        data-field="count"
+        data-value="${num}"
+        aria-pressed="${mockSetup.count === num ? "true" : "false"}"
+      >
+        ${num}問
+      </button>
+    `
+  ).join("");
+
+  const timeChipsHtml = MOCK_TIME_MINUTES_OPTIONS.map(
+    (mins) => `
+      <button
+        type="button"
+        class="filter-chip ${mockSetup.timeMinutes === mins ? "is-active" : ""}"
+        data-action="mock-set-option"
+        data-field="timeMinutes"
+        data-value="${mins}"
+        aria-pressed="${mockSetup.timeMinutes === mins ? "true" : "false"}"
+      >
+        ${mins}分
+      </button>
+    `
+  ).join("");
+
+  const recentHistoryHtml =
+    mockHistory.length > 0
+      ? `
+        <div class="setup-card mock-history-card">
+          <h2 class="setup-group-title">直近の模擬テスト記録</h2>
+          <div class="mock-history-list">
+            ${mockHistory
+              .slice(0, 3)
+              .map((h) => {
+                const pct = h.total > 0 ? Math.round((h.score / h.total) * 100) : 0;
+                const d = h.date ? new Date(h.date) : null;
+                const dateLabel =
+                  d && !Number.isNaN(d.getTime())
+                    ? `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(
+                        d.getMinutes()
+                      ).padStart(2, "0")}`
+                    : "";
+                const scopeText =
+                  MOCK_SCOPE_OPTIONS.find((o) => o.value === h.scope)?.label || "全範囲";
+                return `
+                  <div class="mock-history-item">
+                    <span class="mock-rank-mini rank-${escapeHtml(h.rank || "C")}">${escapeHtml(
+                      h.rank || "C"
+                    )}</span>
+                    <div class="mock-history-main">
+                      <strong>${h.score} / ${h.total}問（${pct}%）</strong>
+                      <small>${escapeHtml(scopeText)}・${escapeHtml(formatDuration(h.timeSec || 0))}${
+                        h.timedOut ? "・時間切れ" : ""
+                      }</small>
+                    </div>
+                    <span class="mock-history-date">${escapeHtml(dateLabel)}</span>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  container.innerHTML = `
+    <div class="setup-topbar">
+      <button type="button" class="btn-quit" data-action="go-home">← ホームへ戻る</button>
+      <h1 class="setup-heading" id="mock-setup-heading">本番模擬テスト設定</h1>
+      <span style="width:60px;"></span>
+    </div>
+
+    <div class="setup-card">
+      <div class="setup-group">
+        <h2 class="setup-group-title">1. 出題範囲</h2>
+        <div class="filter-chip-row">${scopeChipsHtml}</div>
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">2. 問題数</h2>
+        <div class="filter-chip-row">${countChipsHtml}</div>
+        ${
+          candidateCount > 0 && candidateCount < mockSetup.count
+            ? `<p class="helper-caption" style="margin-top:0.5rem;">※「${escapeHtml(
+                scopeLabel
+              )}」の収録問題数は ${candidateCount}問 のため、全 ${candidateCount}問 を出題します。</p>`
+            : ""
+        }
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">3. 制限時間</h2>
+        <div class="filter-chip-row">${timeChipsHtml}</div>
+      </div>
+
+      <div class="mock-rule-box">
+        <div class="mock-rule-title">模擬テストのルール</div>
+        <ul class="mock-rule-list">
+          <li>テスト中は即時解説とヒントを表示せず、本番形式で解きます。</li>
+          <li>問題番号パレットから前後の問題へ移動・見直しができます。</li>
+          <li>全問回答または制限時間終了で一括採点し、単元別正答率と復習導線を表示します。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="setup-footer-card">
+      <div class="setup-match-row">
+        <span>出題予定（${escapeHtml(scopeLabel)}・${mockSetup.timeMinutes}分）</span>
+        <strong class="setup-match-count ${actualCount === 0 ? "is-zero" : ""}">${actualCount}問</strong>
+      </div>
+      ${
+        actualCount === 0
+          ? `
+            <div class="empty-inline-box is-warn" role="status">
+              <div class="empty-inline-title">選択した範囲に問題がありません（0件）</div>
+              <p class="empty-inline-desc">別の出題範囲を選択してください。</p>
+            </div>
+          `
+          : ""
+      }
+      <button
+        type="button"
+        class="btn btn-mock setup-start-btn"
+        id="btn-mock-start"
+        data-action="mock-start"
+        ${actualCount === 0 ? "disabled" : ""}
+      >
+        ${
+          actualCount === 0
+            ? "対象問題なし（開始不可）"
+            : `⏱ 模擬テストを開始する（${actualCount}問 / ${mockSetup.timeMinutes}分）`
+        }
+      </button>
+    </div>
+
+    ${recentHistoryHtml}
+  `;
+}
+
+/**
+ * 赤シートマスク要素（タップで個別開閉）のHTMLを生成する
+ */
+function renderRedMaskButtonHtml({ maskId, text, redSheetOn, revealedSet, inline = false }) {
+  const isRevealed = !redSheetOn || revealedSet.has(maskId);
+  const cls = [
+    "red-sheet-mask",
+    inline ? "is-inline" : "",
+    redSheetOn ? "is-sheet-on" : "is-sheet-off",
+    isRevealed ? "is-revealed" : "is-hidden",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return `
+    <button
+      type="button"
+      class="${cls}"
+      data-action="toggle-red-mask"
+      data-mask-id="${escapeHtml(maskId)}"
+      aria-pressed="${isRevealed ? "true" : "false"}"
+      title="${redSheetOn ? "タップで表示／隠すを切替" : "赤シートOFF中"}"
+    ><span class="red-mask-text">${escapeHtml(text)}</span></button>
+  `;
+}
+
+/**
+ * 赤シート暗記ビュー用の multi_blank 本文HTMLを生成する
+ */
+function renderSummaryMultiBlankPrompt(item, redSheetOn, revealedSet) {
+  const blanksByIndex = new Map((item.blanks || []).map((b) => [Number(b.index), b]));
+  const parts = String(item.prompt || "").split(/\{\{(\d+)\}\}/g);
+
+  return parts
+    .map((segment, i) => {
+      if (i % 2 === 0) {
+        return escapeHtml(segment);
+      }
+      const blankIdx = Number(segment);
+      const blankDef = blanksByIndex.get(blankIdx);
+      const ansText = blankDef?.displayAnswer || `空欄${blankIdx + 1}`;
+      return renderRedMaskButtonHtml({
+        maskId: `item:${item.questionId}:blank:${blankIdx}`,
+        text: ansText,
+        redSheetOn,
+        revealedSet,
+        inline: true,
+      });
+    })
+    .join("");
+}
+
+/**
+ * 赤シート暗記ビューを描画する（Phase 3: 既存 questions から自動生成）
+ */
+export function renderSummaryView(container, { deckData, progressMap, summaryUi }) {
+  const units = deckData?.units || [];
+  const allQuestions = deckData?.questions || [];
+  const { unitId, bookmarkedOnly, redSheetOn, revealedMaskIds } = summaryUi;
+
+  const summaryData = buildRedSheetUnitData(deckData, progressMap, {
+    unitId,
+    bookmarkedOnly,
+  });
+
+  const allFilteredCount = allQuestions.filter(
+    (q) => !bookmarkedOnly || progressMap?.[q.id]?.bookmarked
+  ).length;
+
+  const unitTabsHtml = [
+    `
+      <button
+        type="button"
+        class="summary-unit-tab ${unitId === "all" ? "is-active" : ""}"
+        data-action="summary-select-unit"
+        data-unit-id="all"
+      >
+        すべて <small>(${allFilteredCount})</small>
+      </button>
+    `,
+    ...units.map((u) => {
+      const count = allQuestions.filter(
+        (q) => q.unitId === u.id && (!bookmarkedOnly || progressMap?.[q.id]?.bookmarked)
+      ).length;
+      const label = u.name || u.title || u.id;
+      return `
+        <button
+          type="button"
+          class="summary-unit-tab ${unitId === u.id ? "is-active" : ""}"
+          data-action="summary-select-unit"
+          data-unit-id="${escapeHtml(u.id)}"
+        >
+          ${escapeHtml(label)} <small>(${count})</small>
+        </button>
+      `;
+    }),
+  ].join("");
+
+  const groupsHtml =
+    summaryData.groups.length === 0
+      ? `
+        <div class="empty-inline-box" style="text-align:center;padding:1.5rem 1rem;">
+          <div class="empty-inline-title">表示できる重要ポイントがありません</div>
+          <p class="empty-inline-desc">
+            ${
+              bookmarkedOnly
+                ? "★ブックマーク済みの問題が選択範囲にありません。★フィルタを解除するか、問題演習でブックマークを追加してください。"
+                : "別の単元タブを選択してください。"
+            }
+          </p>
+          ${
+            bookmarkedOnly
+              ? `
+                <button type="button" class="btn btn-secondary btn-sm" data-action="summary-toggle-bookmark-filter">
+                  ★ブックマーク絞り込みを解除
+                </button>
+              `
+              : ""
+          }
+        </div>
+      `
+      : summaryData.groups
+          .map((group) => {
+            const itemsHtml = group.items
+              .map((item) => {
+                const typeLabel = TYPE_LABELS[item.type] || item.type;
+                let contentHtml = "";
+
+                if (item.type === "multi_blank") {
+                  contentHtml = `
+                    <div class="summary-prompt-text summary-blank-text">
+                      ${renderSummaryMultiBlankPrompt(item, redSheetOn, revealedMaskIds)}
+                    </div>
+                  `;
+                } else {
+                  const answerLabel =
+                    item.type === "text_input"
+                      ? "重要用語"
+                      : item.type === "true_false"
+                      ? "正誤"
+                      : item.type === "multi_select"
+                      ? "正解（すべて）"
+                      : "正解";
+
+                  const masksHtml = item.answerItems
+                    .map((ans, aIdx) =>
+                      renderRedMaskButtonHtml({
+                        maskId: `item:${item.questionId}:ans:${aIdx}`,
+                        text: ans,
+                        redSheetOn,
+                        revealedSet: revealedMaskIds,
+                      })
+                    )
+                    .join("");
+
+                  contentHtml = `
+                    <div class="summary-prompt-text">${escapeHtml(item.prompt)}</div>
+                    <div class="summary-answer-block">
+                      <span class="summary-answer-label">${answerLabel}</span>
+                      <div class="summary-answer-masks">${masksHtml}</div>
+                    </div>
+                  `;
+                }
+
+                return `
+                  <article class="summary-point-card">
+                    <div class="summary-point-head">
+                      <div class="summary-point-badges">
+                        <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
+                        ${
+                          item.source
+                            ? `<span class="badge badge-source">${escapeHtml(item.source)}</span>`
+                            : ""
+                        }
+                      </div>
+                      <button
+                        type="button"
+                        class="btn-bookmark ${item.bookmarked ? "is-active" : ""}"
+                        data-action="summary-toggle-item-bookmark"
+                        data-question-id="${escapeHtml(item.questionId)}"
+                        aria-pressed="${item.bookmarked ? "true" : "false"}"
+                        title="ブックマーク切替"
+                      >
+                        ${item.bookmarked ? "★" : "☆"}
+                      </button>
+                    </div>
+
+                    ${contentHtml}
+
+                    ${
+                      item.explanation
+                        ? `
+                          <div class="summary-explanation-box">
+                            <span class="summary-exp-label">ポイント解説</span>
+                            <p class="summary-exp-text">${escapeHtml(item.explanation)}</p>
+                          </div>
+                        `
+                        : ""
+                    }
+                    ${
+                      item.memo
+                        ? `<p class="summary-memo-note">📝 メモ: ${escapeHtml(item.memo)}</p>`
+                        : ""
+                    }
+                  </article>
+                `;
+              })
+              .join("");
+
+            const tablesHtml =
+              group.tables.length > 0
+                ? `
+                  <div class="summary-tables-section">
+                    <h3 class="summary-sub-heading">📊 比較表まとめ（セルをタップでめくれます）</h3>
+                    ${group.tables
+                      .map((tbl, tIdx) => {
+                        const headersHtml = tbl.headers
+                          .map((h) => `<th scope="col">${escapeHtml(h)}</th>`)
+                          .join("");
+                        const rowsHtml = tbl.rows
+                          .map(
+                            (row, rIdx) => `
+                              <tr>
+                                ${(row || [])
+                                  .map((cell, cIdx) => {
+                                    if (cIdx === 0) {
+                                      return `<th scope="row" class="summary-table-rowhead">${escapeHtml(
+                                        cell
+                                      )}</th>`;
+                                    }
+                                    return `<td>${renderRedMaskButtonHtml({
+                                      maskId: `tbl:${tbl.questionId}:${tIdx}:${rIdx}:${cIdx}`,
+                                      text: cell,
+                                      redSheetOn,
+                                      revealedSet: revealedMaskIds,
+                                    })}</td>`;
+                                  })
+                                  .join("")}
+                              </tr>
+                            `
+                          )
+                          .join("");
+
+                        return `
+                          <div class="summary-table-card">
+                            <div class="summary-table-meta">
+                              <span>${escapeHtml(tbl.caption || tbl.source || "整理・比較表")}</span>
+                            </div>
+                            <div class="table-scroll-wrap">
+                              <table class="ref-table summary-ref-table">
+                                <thead><tr>${headersHtml}</tr></thead>
+                                <tbody>${rowsHtml}</tbody>
+                              </table>
+                            </div>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                `
+                : "";
+
+            return `
+              <section class="summary-unit-section">
+                <div class="summary-unit-header">
+                  <h2 class="summary-unit-title">${escapeHtml(group.unitName)}</h2>
+                  <span class="unit-count-badge">${group.items.length}項目</span>
+                </div>
+                ${
+                  group.unitPages
+                    ? `<p class="unit-pages" style="margin:0 0 0.7rem;">${escapeHtml(group.unitPages)}</p>`
+                    : ""
+                }
+                <div class="summary-point-list">
+                  ${itemsHtml}
+                </div>
+                ${tablesHtml}
+              </section>
+            `;
+          })
+          .join("");
+
+  container.innerHTML = `
+    <div class="setup-topbar">
+      <button type="button" class="btn-quit" data-action="go-home">← ホームへ戻る</button>
+      <h1 class="setup-heading" id="summary-heading">赤シート暗記まとめ</h1>
+      <span class="section-sub-label">${summaryData.totalItems}件</span>
+    </div>
+
+    <div class="summary-toolbar">
+      <div class="summary-toolbar-row">
+        <button
+          type="button"
+          class="btn-redsheet-toggle ${redSheetOn ? "is-on" : ""}"
+          id="btn-redsheet-toggle"
+          data-action="summary-toggle-red-sheet"
+          aria-pressed="${redSheetOn ? "true" : "false"}"
+        >
+          ${redSheetOn ? "🟥 赤シート ON" : "⬜ 赤シート OFF"}
+        </button>
+
+        <div class="summary-bulk-btns">
+          <button
+            type="button"
+            class="btn-mini"
+            id="btn-summary-hide-all"
+            data-action="summary-hide-all"
+            ${!redSheetOn ? "disabled" : ""}
+          >
+            すべて隠す
+          </button>
+          <button
+            type="button"
+            class="btn-mini"
+            id="btn-summary-show-all"
+            data-action="summary-show-all"
+            ${!redSheetOn ? "disabled" : ""}
+          >
+            すべて表示
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="filter-chip summary-bm-chip ${bookmarkedOnly ? "is-active" : ""}"
+          data-action="summary-toggle-bookmark-filter"
+          aria-pressed="${bookmarkedOnly ? "true" : "false"}"
+        >
+          ★のみ
+        </button>
+      </div>
+      <p class="summary-toolbar-hint">
+        ${
+          redSheetOn
+            ? "赤いシート部分をタップすると個別にめくれます（もう一度タップで再度隠せます）。"
+            : "赤シートOFF中：すべての重要語句・比較表セルを表示しています。"
+        }
+      </p>
+    </div>
+
+    <div class="summary-unit-tabs" role="tablist" aria-label="単元フィルタ">
+      ${unitTabsHtml}
+    </div>
+
+    <div class="summary-groups-wrap">
+      ${groupsHtml}
+    </div>
+  `;
+}
+
