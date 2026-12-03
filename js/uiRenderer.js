@@ -1,6 +1,12 @@
 /**
- * 全ビュー・5形式問題UI・比較表・解説レンダラー（Phase 1）
+ * 全ビュー・5形式問題UI・比較表・解説レンダラー（Phase 2）
  */
+
+import {
+  SPECIAL_TRAININGS,
+  SPECIAL_TRAINING_TAGS,
+  computeProgressSummary,
+} from "./quizEngine.js";
 
 const TYPE_LABELS = {
   choice: "4択問題",
@@ -10,11 +16,20 @@ const TYPE_LABELS = {
   multi_select: "複数選択",
 };
 
+const ALL_QUESTION_TYPES = ["choice", "multi_blank", "true_false", "text_input", "multi_select"];
+
 const DIFFICULTY_LABELS = {
   basic: "基礎",
   standard: "標準",
   normal: "標準",
   hard: "応用",
+};
+
+const STATUS_META = {
+  unanswered: { label: "未回答", className: "badge-status-unanswered" },
+  weak: { label: "苦手・△", className: "badge-status-weak" },
+  learning: { label: "学習中", className: "badge-status-learning" },
+  mastered: { label: "習得済", className: "badge-status-mastered" },
 };
 
 /**
@@ -39,6 +54,20 @@ export function formatDuration(seconds) {
   return `${mins}分${rem}秒`;
 }
 
+function getStatusNextReviewText(progressEntry) {
+  const status = progressEntry?.status || "unanswered";
+  if (status === "mastered") {
+    return `習得済（連続${progressEntry.streak || 2}回正解・次回復習 +3日）`;
+  }
+  if (status === "learning") {
+    return `学習中（連続${progressEntry.streak || 1}回正解・次回復習 +1日）`;
+  }
+  if (status === "weak") {
+    return "苦手・要復習（今日の復習対象に追加）";
+  }
+  return "未回答";
+}
+
 /**
  * 読み込み中・エラー表示を描画する
  */
@@ -59,50 +88,158 @@ export function renderStatusView(container, { loading = false, errorMessage = ""
 }
 
 /**
- * ホーム画面を描画する（Phase 1 基本骨格）
+ * ホーム画面を描画する（Phase 2: 習熟度サマリー・今日の復習・詳細フィルタ・3大特訓・単元別進捗）
  */
-export function renderHomeView(container, deckData) {
+export function renderHomeView(
+  container,
+  { deckData, progressMap, stats, studyStreak, storageNotice, trainingCounts }
+) {
   const questions = deckData.questions || [];
   const units = deckData.units || [];
+  const overall = computeProgressSummary(questions, progressMap);
+
+  const storageNoticeHtml = storageNotice
+    ? `
+      <div class="notice-banner notice-warn" role="alert">
+        <div class="notice-body">
+          <strong>保存データの復旧通知:</strong> ${escapeHtml(storageNotice)}
+        </div>
+        <button type="button" class="notice-close-btn" data-action="dismiss-storage-notice" aria-label="通知を閉じる">
+          ✕
+        </button>
+      </div>
+    `
+    : "";
+
+  const reviewActionHtml =
+    overall.dueCount > 0
+      ? `
+        <button
+          type="button"
+          class="btn btn-review"
+          id="btn-start-review"
+          data-action="start-review"
+        >
+          🔁 今日の復習を始める
+          <span class="btn-count-pill">${overall.dueCount}問</span>
+        </button>
+      `
+      : `
+        <div class="empty-inline-box" id="review-empty-fallback">
+          <div class="empty-inline-title">🔁 今日の復習（対象 0件）</div>
+          <p class="empty-inline-desc">
+            現在、間違えた問題や自信なし（△）・復習期限到来の問題はありません。単元別演習や3大特訓から学習を進めましょう。
+          </p>
+        </div>
+      `;
+
+  const trainingCardsHtml = SPECIAL_TRAININGS.map((training) => {
+    const count = trainingCounts?.[training.id] ?? 0;
+    const tagChips = training.tags
+      .map((tag) => `<span class="training-tag-chip">${escapeHtml(tag)}</span>`)
+      .join("");
+
+    return `
+      <button
+        type="button"
+        class="training-card"
+        data-action="start-training"
+        data-training-id="${escapeHtml(training.id)}"
+        ${count === 0 ? "disabled" : ""}
+      >
+        <div class="training-card-head">
+          <span class="training-title">${escapeHtml(training.title)}</span>
+          <span class="unit-count-badge ${count === 0 ? "is-empty" : ""}">${count}問</span>
+        </div>
+        <p class="training-subtitle">${escapeHtml(training.subtitle)}</p>
+        <div class="training-tags-row">${tagChips}</div>
+        ${
+          count === 0
+            ? `<p class="training-empty-note">現在のデータに該当問題がありません（0件）</p>`
+            : ""
+        }
+      </button>
+    `;
+  }).join("");
 
   const unitCardsHtml = units
     .map((unit) => {
-      const count = questions.filter((q) => q.unitId === unit.id).length;
+      const unitQuestions = questions.filter((q) => q.unitId === unit.id);
+      const unitStats = computeProgressSummary(unitQuestions, progressMap);
       const unitTitle = unit.name || unit.title || unit.id;
+      const unitPages = unit.pages ? `<span class="unit-pages">${escapeHtml(unit.pages)}</span>` : "";
+
       return `
         <button
           type="button"
           class="unit-card"
           data-action="start-unit"
           data-unit-id="${escapeHtml(unit.id)}"
-          ${count === 0 ? "disabled" : ""}
+          ${unitStats.total === 0 ? "disabled" : ""}
         >
-          <span class="unit-name">${escapeHtml(unitTitle)}</span>
-          <span class="unit-count-badge">${count}問</span>
+          <div class="unit-card-main">
+            <div class="unit-card-top">
+              <span class="unit-name">${escapeHtml(unitTitle)}</span>
+              <span class="unit-count-badge">${unitStats.total}問</span>
+            </div>
+            ${unitPages}
+            <div class="unit-progress-row">
+              <div class="progress-track progress-track-sm">
+                <div class="progress-fill" style="width: ${unitStats.masteryRate}%;"></div>
+              </div>
+              <span class="unit-mastery-text">習得 ${unitStats.mastered}/${unitStats.total}（${unitStats.masteryRate}%）</span>
+            </div>
+          </div>
         </button>
       `;
     })
     .join("");
 
   container.innerHTML = `
+    ${storageNoticeHtml}
+
     <div class="hero-card">
-      <span class="subject-eyebrow">${escapeHtml(deckData.subject || "高校保健")}</span>
+      <div class="hero-top-row">
+        <span class="subject-eyebrow">${escapeHtml(deckData.subject || "高校保健")}</span>
+        <span class="streak-badge" title="連続学習日数">🔥 ${studyStreak}日連続</span>
+      </div>
       <h1 class="hero-title" id="home-deck-title">${escapeHtml(deckData.title || "定期テスト対策")}</h1>
       <p class="hero-desc">${escapeHtml(deckData.description || "")}</p>
-      <div class="hero-meta-row">
-        <span class="meta-chip">収録問題数: ${questions.length}問</span>
-        <span class="meta-chip">対象単元: ${units.length}単元</span>
-        <span class="meta-chip">全5出題形式対応</span>
+
+      <div class="mastery-summary-box">
+        <div class="mastery-header-row">
+          <span class="mastery-label">全体習得率</span>
+          <span class="mastery-pct">${overall.masteryRate}% <small>（${overall.mastered} / ${overall.total}問 習得済）</small></span>
+        </div>
+        <div class="progress-track" role="progressbar" aria-valuenow="${overall.masteryRate}" aria-valuemin="0" aria-valuemax="100">
+          <div class="progress-fill" style="width: ${overall.masteryRate}%;"></div>
+        </div>
+        <div class="status-breakdown-row">
+          <span class="status-dot-chip is-mastered">習得済 ${overall.mastered}</span>
+          <span class="status-dot-chip is-learning">学習中 ${overall.learning}</span>
+          <span class="status-dot-chip is-weak">苦手・△ ${overall.weak}</span>
+          <span class="status-dot-chip is-unanswered">未回答 ${overall.unanswered}</span>
+          <span class="status-dot-chip is-bookmark">★ ${overall.bookmarked}</span>
+        </div>
+        <div class="kpi-sub-row">
+          <span>累計解答数: <strong>${stats?.totalAnswered || 0}回</strong></span>
+          <span>復習推奨: <strong>${overall.dueCount}件</strong></span>
+        </div>
       </div>
+
+      <div class="review-action-wrap">
+        ${reviewActionHtml}
+      </div>
+
       <div class="start-actions">
         <button
           type="button"
           class="btn btn-primary"
-          id="btn-start-all"
-          data-action="start-all"
+          id="btn-open-setup"
+          data-action="open-setup"
           ${questions.length === 0 ? "disabled" : ""}
         >
-          全${questions.length}問を順番に演習
+          🎯 詳細フィルタ演習
         </button>
         <button
           type="button"
@@ -111,13 +248,33 @@ export function renderHomeView(container, deckData) {
           data-action="start-shuffle"
           ${questions.length === 0 ? "disabled" : ""}
         >
-          シャッフルして演習
+          シャッフル全問演習
+        </button>
+      </div>
+      <div class="quick-sub-action">
+        <button
+          type="button"
+          class="btn-text-link"
+          id="btn-start-all"
+          data-action="start-all"
+          ${questions.length === 0 ? "disabled" : ""}
+        >
+          全${questions.length}問を順番通りに演習する →
         </button>
       </div>
     </div>
 
     <h2 class="section-heading">
+      <span>保健専用・3大特訓</span>
+      <span class="section-sub-label">タグ別ピンポイント対策</span>
+    </h2>
+    <div class="training-grid">
+      ${trainingCardsHtml}
+    </div>
+
+    <h2 class="section-heading">
       <span>単元ごとに演習</span>
+      <span class="section-sub-label">${units.length}単元</span>
     </h2>
     <div class="unit-list">
       ${unitCardsHtml}
@@ -129,8 +286,249 @@ export function renderHomeView(container, deckData) {
         <span><kbd>1</kbd>〜<kbd>4</kbd> 選択肢を選択</span>
         <span><kbd>O</kbd> / <kbd>X</kbd> 正誤判定（○ / ×）</span>
         <span><kbd>H</kbd> ヒント開閉</span>
+        <span><kbd>B</kbd> ★ブックマーク</span>
         <span><kbd>Enter</kbd> 解答する・次の問題へ</span>
       </div>
+    </div>
+  `;
+}
+
+/**
+ * 詳細フィルタ演習画面（QuizSetup）を描画する
+ */
+export function renderSetupView(container, { deckData, setupState, matchedCount }) {
+  const units = deckData.units || [];
+  const questions = deckData.questions || [];
+  const selectedUnitSet = new Set(setupState.unitIds);
+  const selectedTypeSet = new Set(setupState.types);
+  const selectedTagSet = new Set(setupState.trainingTags);
+
+  const hasCh3 = units.some((u) => u.id.startsWith("ch3_"));
+  const hasCh4 = units.some((u) => u.id.startsWith("ch4_"));
+
+  const unitCheckboxesHtml = units
+    .map((unit) => {
+      const count = questions.filter((q) => q.unitId === unit.id).length;
+      const checked = selectedUnitSet.has(unit.id);
+      const unitTitle = unit.name || unit.title || unit.id;
+      return `
+        <label class="filter-check-item ${checked ? "is-checked" : ""}">
+          <input
+            type="checkbox"
+            data-setup-unit="${escapeHtml(unit.id)}"
+            ${checked ? "checked" : ""}
+          />
+          <span class="filter-check-label">${escapeHtml(unitTitle)}</span>
+          <span class="filter-check-count">${count}問</span>
+        </label>
+      `;
+    })
+    .join("");
+
+  const typeChipsHtml = ALL_QUESTION_TYPES.map((typeKey) => {
+    const active = selectedTypeSet.has(typeKey);
+    const count = questions.filter((q) => q.type === typeKey).length;
+    return `
+      <button
+        type="button"
+        class="filter-chip ${active ? "is-active" : ""}"
+        data-action="setup-toggle-type"
+        data-type="${escapeHtml(typeKey)}"
+        aria-pressed="${active ? "true" : "false"}"
+      >
+        ${escapeHtml(TYPE_LABELS[typeKey] || typeKey)} <small>(${count})</small>
+      </button>
+    `;
+  }).join("");
+
+  const trainingTagChipsHtml = SPECIAL_TRAINING_TAGS.map((tag) => {
+    const active = selectedTagSet.has(tag);
+    return `
+      <button
+        type="button"
+        class="filter-chip ${active ? "is-active" : ""}"
+        data-action="setup-toggle-training-tag"
+        data-tag="${escapeHtml(tag)}"
+        aria-pressed="${active ? "true" : "false"}"
+      >
+        ${escapeHtml(tag)}
+      </button>
+    `;
+  }).join("");
+
+  const masteryOptions = [
+    { value: "all", label: "すべて" },
+    { value: "unanswered", label: "未回答" },
+    { value: "weak", label: "苦手・△" },
+    { value: "not_mastered", label: "習得済み以外" },
+    { value: "bookmarked", label: "★ブックマークのみ" },
+  ];
+
+  const masteryHtml = masteryOptions
+    .map(
+      (opt) => `
+      <button
+        type="button"
+        class="filter-chip ${setupState.mastery === opt.value ? "is-active" : ""}"
+        data-action="setup-set-option"
+        data-field="mastery"
+        data-value="${opt.value}"
+        aria-pressed="${setupState.mastery === opt.value ? "true" : "false"}"
+      >
+        ${opt.label}
+      </button>
+    `
+    )
+    .join("");
+
+  const difficultyOptions = [
+    { value: "all", label: "すべて" },
+    { value: "basic", label: "基礎" },
+    { value: "standard", label: "標準" },
+    { value: "hard", label: "応用" },
+  ];
+
+  const difficultyHtml = difficultyOptions
+    .map(
+      (opt) => `
+      <button
+        type="button"
+        class="filter-chip ${setupState.difficulty === opt.value ? "is-active" : ""}"
+        data-action="setup-set-option"
+        data-field="difficulty"
+        data-value="${opt.value}"
+        aria-pressed="${setupState.difficulty === opt.value ? "true" : "false"}"
+      >
+        ${opt.label}
+      </button>
+    `
+    )
+    .join("");
+
+  const limitOptions = [
+    { value: "5", label: "5問" },
+    { value: "10", label: "10問" },
+    { value: "20", label: "20問" },
+    { value: "all", label: "全問" },
+  ];
+
+  const limitHtml = limitOptions
+    .map(
+      (opt) => `
+      <button
+        type="button"
+        class="filter-chip ${String(setupState.limit) === opt.value ? "is-active" : ""}"
+        data-action="setup-set-option"
+        data-field="limit"
+        data-value="${opt.value}"
+      >
+        ${opt.label}
+      </button>
+    `
+    )
+    .join("");
+
+  const effectiveCount =
+    setupState.limit === "all"
+      ? matchedCount
+      : Math.min(matchedCount, Number(setupState.limit) || matchedCount);
+
+  container.innerHTML = `
+    <div class="setup-topbar">
+      <button type="button" class="btn-quit" data-action="go-home">← ホームへ戻る</button>
+      <h1 class="setup-heading" id="setup-heading">詳細フィルタ演習</h1>
+      <button type="button" class="btn-text-link" data-action="setup-reset">条件リセット</button>
+    </div>
+
+    <div class="setup-card">
+      <div class="setup-group">
+        <div class="setup-group-head">
+          <h2 class="setup-group-title">1. 単元</h2>
+          <div class="setup-quick-btns">
+            <button type="button" class="btn-mini" data-action="setup-select-units" data-scope="all">全選択</button>
+            <button type="button" class="btn-mini" data-action="setup-select-units" data-scope="none">全解除</button>
+            ${hasCh3 ? `<button type="button" class="btn-mini" data-action="setup-select-units" data-scope="ch3">第3章のみ</button>` : ""}
+            ${hasCh4 ? `<button type="button" class="btn-mini" data-action="setup-select-units" data-scope="ch4">第4章のみ</button>` : ""}
+          </div>
+        </div>
+        <div class="filter-check-list">${unitCheckboxesHtml}</div>
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">2. 出題形式</h2>
+        <div class="filter-chip-row">${typeChipsHtml}</div>
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">3. 保健特訓タグ（任意・複数選択可）</h2>
+        <p class="helper-caption">未選択の場合はすべてのタグを対象にします</p>
+        <div class="filter-chip-row">${trainingTagChipsHtml}</div>
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">4. 習熟度・ブックマーク</h2>
+        <div class="filter-chip-row">${masteryHtml}</div>
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">5. 難易度</h2>
+        <div class="filter-chip-row">${difficultyHtml}</div>
+      </div>
+
+      <div class="setup-group">
+        <h2 class="setup-group-title">6. 出題設定</h2>
+        <div class="setup-inline-options">
+          <div>
+            <div class="setup-sub-label">問題数</div>
+            <div class="filter-chip-row">${limitHtml}</div>
+          </div>
+          <div>
+            <div class="setup-sub-label">出題順</div>
+            <div class="filter-chip-row">
+              <button type="button" class="filter-chip ${setupState.order === "random" ? "is-active" : ""}" data-action="setup-set-option" data-field="order" data-value="random">ランダム</button>
+              <button type="button" class="filter-chip ${setupState.order === "sequential" ? "is-active" : ""}" data-action="setup-set-option" data-field="order" data-value="sequential">順番通り</button>
+            </div>
+          </div>
+          <div>
+            <div class="setup-sub-label">穴埋め方式</div>
+            <div class="filter-chip-row">
+              <button type="button" class="filter-chip ${setupState.blankMode === "wordBank" ? "is-active" : ""}" data-action="setup-set-option" data-field="blankMode" data-value="wordBank">語群タップ</button>
+              <button type="button" class="filter-chip ${setupState.blankMode === "keyboard" ? "is-active" : ""}" data-action="setup-set-option" data-field="blankMode" data-value="keyboard">キーボード入力</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="setup-footer-card">
+      <div class="setup-match-row">
+        <span>条件に一致する問題</span>
+        <strong class="setup-match-count ${matchedCount === 0 ? "is-zero" : ""}">${matchedCount}問</strong>
+      </div>
+      ${
+        matchedCount === 0
+          ? `
+            <div class="empty-inline-box is-warn" role="status">
+              <div class="empty-inline-title">該当する問題が0件です</div>
+              <p class="empty-inline-desc">
+                選択中のフィルタ条件に一致する問題がありません。単元・習熟度・特訓タグの条件を緩めるか、リセットしてください。
+              </p>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="setup-reset">
+                フィルタを初期状態に戻す
+              </button>
+            </div>
+          `
+          : ""
+      }
+      <button
+        type="button"
+        class="btn btn-primary setup-start-btn"
+        id="btn-setup-start"
+        data-action="setup-start"
+        ${matchedCount === 0 ? "disabled" : ""}
+      >
+        ${matchedCount === 0 ? "該当問題なし（開始不可）" : `この条件で演習スタート（${effectiveCount}問）`}
+      </button>
     </div>
   `;
 }
@@ -477,17 +875,61 @@ function renderAnswerControlHtml(question, quizUiState) {
 }
 
 /**
- * 解説パネルを描画する
+ * 解説パネルを描画する（Phase 2: 自己評価○/△・ステータス更新表示・自分用メモ）
  */
-function renderExplanationHtml(question, gradeResult, isLastQuestion) {
+function renderExplanationHtml(question, quizUiState, questionProgress, isLastQuestion) {
+  const { gradeResult, confidence } = quizUiState;
   if (!gradeResult) return "";
 
-  const bannerClass = gradeResult.isCorrect ? "is-correct" : "is-wrong";
+  const isUnsure = gradeResult.isCorrect && confidence === "unsure";
+  const bannerClass = !gradeResult.isCorrect
+    ? "is-wrong"
+    : isUnsure
+    ? "is-unsure"
+    : "is-correct";
   const bannerTitle = gradeResult.isCorrect
-    ? "✓ 正解！"
+    ? isUnsure
+      ? "△ 正解（自信なし・要復習に登録）"
+      : "✓ 正解！"
     : gradeResult.skipped
-    ? "解説を確認（パス）"
-    : "✗ 不正解";
+    ? "解説を確認（パス・要復習に登録）"
+    : "✗ 不正解（要復習に登録）";
+
+  const confidenceSelectorHtml = gradeResult.isCorrect
+    ? `
+      <div class="confidence-box" role="group" aria-label="理解度の自己評価">
+        <span class="confidence-label">手応えを記録:</span>
+        <div class="confidence-btns">
+          <button
+            type="button"
+            class="confidence-btn ${confidence === "confident" ? "is-active-confident" : ""}"
+            data-action="set-confidence"
+            data-confidence="confident"
+            aria-pressed="${confidence === "confident" ? "true" : "false"}"
+          >
+            ○ 自信あり
+          </button>
+          <button
+            type="button"
+            class="confidence-btn ${confidence === "unsure" ? "is-active-unsure" : ""}"
+            data-action="set-confidence"
+            data-confidence="unsure"
+            aria-pressed="${confidence === "unsure" ? "true" : "false"}"
+          >
+            △ 自信なし・要復習
+          </button>
+        </div>
+      </div>
+    `
+    : "";
+
+  const statusMeta = STATUS_META[questionProgress?.status || "unanswered"] || STATUS_META.unanswered;
+  const statusUpdateHtml = `
+    <div class="status-update-row">
+      <span class="badge ${statusMeta.className}">${escapeHtml(statusMeta.label)}</span>
+      <span class="status-update-detail">${escapeHtml(getStatusNextReviewText(questionProgress))}</span>
+    </div>
+  `;
 
   const blankBreakdownHtml =
     question.type === "multi_blank" && Array.isArray(gradeResult.blankResults)
@@ -535,11 +977,16 @@ function renderExplanationHtml(question, gradeResult, isLastQuestion) {
     }
   }
 
+  const savedMemo = questionProgress?.memo || "";
+
   return `
     <div class="explanation-card" id="explanation-panel">
       <div class="judge-banner ${bannerClass}">
         <span class="judge-title">${bannerTitle}</span>
       </div>
+
+      ${confidenceSelectorHtml}
+      ${statusUpdateHtml}
 
       <div class="model-answer-box">
         <div class="model-answer-label">模範解答</div>
@@ -553,6 +1000,23 @@ function renderExplanationHtml(question, gradeResult, isLastQuestion) {
       ${choiceExplanationsHtml}
       ${renderReferenceTableHtml(question.referenceTable)}
 
+      <div class="memo-box">
+        <div class="memo-header-row">
+          <label class="exp-section-title" style="margin:0;" for="question-memo-input">📝 自分用メモ（自動保存）</label>
+          <span class="memo-saved-indicator" id="memo-saved-indicator">${savedMemo ? "保存済み" : ""}</span>
+        </div>
+        <input
+          type="text"
+          id="question-memo-input"
+          class="text-field memo-input"
+          data-memo-question-id="${escapeHtml(question.id)}"
+          placeholder="覚え方のコツやひっかけ注意点を1行でメモ…"
+          maxlength="300"
+          value="${escapeHtml(savedMemo)}"
+          autocomplete="off"
+        />
+      </div>
+
       <div class="next-btn-wrap">
         <button type="button" class="btn btn-primary" id="btn-next-question" data-action="next-question">
           ${isLastQuestion ? "結果画面へ進む（Enter）" : "次の問題へ（Enter）"}
@@ -565,7 +1029,10 @@ function renderExplanationHtml(question, gradeResult, isLastQuestion) {
 /**
  * クイズプレイ画面を描画する
  */
-export function renderQuizView(container, { session, unitsMap, quizUiState, canSubmit }) {
+export function renderQuizView(
+  container,
+  { session, unitsMap, quizUiState, canSubmit, questionProgress }
+) {
   const total = session.questions.length;
   const currentNum = session.currentIndex + 1;
   const progressPct = total > 0 ? Math.round((currentNum / total) * 100) : 0;
@@ -580,6 +1047,9 @@ export function renderQuizView(container, { session, unitsMap, quizUiState, canS
   const diffLabel = DIFFICULTY_LABELS[diffKey] || diffKey;
   const diffClass = diffKey === "hard" ? "badge-diff-hard" : "badge-diff-standard";
   const sourceText = question.source || question.sourceRef || "";
+
+  const statusMeta = STATUS_META[questionProgress?.status || "unanswered"] || STATUS_META.unanswered;
+  const isBookmarked = Boolean(questionProgress?.bookmarked);
 
   const tagsHtml =
     Array.isArray(question.tags) && question.tags.length > 0
@@ -644,7 +1114,19 @@ export function renderQuizView(container, { session, unitsMap, quizUiState, canS
       <div class="quiz-topbar-row">
         <span class="quiz-progress-label">${currentNum} / ${total}</span>
         <span class="quiz-unit-label">${escapeHtml(unitLabel)}</span>
-        <button type="button" class="btn-quit" data-action="quit-quiz">中断して戻る</button>
+        <div class="quiz-topbar-actions">
+          <button
+            type="button"
+            class="btn-bookmark ${isBookmarked ? "is-active" : ""}"
+            id="btn-toggle-bookmark"
+            data-action="toggle-bookmark"
+            aria-pressed="${isBookmarked ? "true" : "false"}"
+            title="ブックマーク切替（Bキー）"
+          >
+            ${isBookmarked ? "★" : "☆"}
+          </button>
+          <button type="button" class="btn-quit" data-action="quit-quiz">中断</button>
+        </div>
       </div>
       <div class="progress-track" role="progressbar" aria-valuenow="${currentNum}" aria-valuemin="1" aria-valuemax="${total}">
         <div class="progress-fill" style="width: ${progressPct}%;"></div>
@@ -654,6 +1136,7 @@ export function renderQuizView(container, { session, unitsMap, quizUiState, canS
     <article class="question-card">
       <div class="question-badges">
         <span class="badge badge-type">${escapeHtml(typeLabel)}</span>
+        <span class="badge ${statusMeta.className}">${escapeHtml(statusMeta.label)}</span>
         <span class="badge ${diffClass}">難易度: ${escapeHtml(diffLabel)}</span>
         ${sourceText ? `<span class="badge badge-source">出典: ${escapeHtml(sourceText)}</span>` : ""}
       </div>
@@ -664,32 +1147,40 @@ export function renderQuizView(container, { session, unitsMap, quizUiState, canS
       ${actionsHtml}
     </article>
 
-    ${renderExplanationHtml(question, quizUiState.gradeResult, isLastQuestion)}
+    ${renderExplanationHtml(question, quizUiState, questionProgress, isLastQuestion)}
   `;
 }
 
 /**
- * 結果画面を描画する（Phase 1 セッション結果一覧）
+ * 結果画面を描画する（Phase 2: 間違い＆△解き直し・メモ＆★表示）
  */
-export function renderResultView(container, summary) {
+export function renderResultView(container, summary, progressMap = {}) {
+  const retryCount = summary.retryTargetQuestions?.length || 0;
+
   const reviewItemsHtml = summary.records
     .map((rec, idx) => {
       const q = rec.question;
       const r = rec.result;
+      const isUnsure = r.isCorrect && rec.confidence === "unsure";
+      const progress = progressMap[q.id];
       const sourceText = q.source || q.sourceRef || "";
       const promptPreview = String(q.prompt || "")
         .replace(/\{\{(\d+)\}\}/g, " [空欄] ")
         .replace(/\s+/g, " ")
         .slice(0, 68);
 
+      const markClass = !r.isCorrect ? "is-wrong" : isUnsure ? "is-unsure" : "is-correct";
+      const markSymbol = !r.isCorrect ? "×" : isUnsure ? "△" : "○";
+      const bookmarkMark = progress?.bookmarked ? `<span class="review-star" title="ブックマーク済み">★</span>` : "";
+
       return `
         <details class="review-accordion">
           <summary class="review-summary">
-            <span class="review-mark ${r.isCorrect ? "is-correct" : "is-wrong"}">
-              ${r.isCorrect ? "○" : "×"}
+            <span class="review-mark ${markClass}">
+              ${markSymbol}
             </span>
             <span style="flex:1;">
-              Q${idx + 1}. ${escapeHtml(promptPreview)}${q.prompt.length > 68 ? "…" : ""}
+              Q${idx + 1}. ${escapeHtml(promptPreview)}${q.prompt.length > 68 ? "…" : ""} ${bookmarkMark}
               ${
                 sourceText
                   ? `<br><small style="color:var(--text-muted);font-weight:500;">出典: ${escapeHtml(sourceText)}</small>`
@@ -702,12 +1193,44 @@ export function renderResultView(container, summary) {
             <div style="font-weight:700;margin-bottom:0.5rem;">${escapeHtml(r.correctDisplay)}</div>
             <div class="exp-section-title">解説</div>
             <p class="exp-body">${escapeHtml(q.explanation || "")}</p>
+            ${
+              progress?.memo
+                ? `
+                  <div class="exp-section-title">📝 自分用メモ</div>
+                  <p class="exp-body review-memo-text">${escapeHtml(progress.memo)}</p>
+                `
+                : ""
+            }
             ${renderReferenceTableHtml(q.referenceTable)}
           </div>
         </details>
       `;
     })
     .join("");
+
+  const retryWeakHtml =
+    retryCount > 0
+      ? `
+        <div class="result-primary-retry">
+          <button
+            type="button"
+            class="btn btn-review"
+            data-action="retry-weak"
+            id="btn-retry-weak"
+          >
+            🔁 間違えた・△問題だけ今すぐ解き直す
+            <span class="btn-count-pill">${retryCount}問</span>
+          </button>
+        </div>
+      `
+      : `
+        <div class="empty-inline-box is-success" id="result-no-weak-fallback">
+          <div class="empty-inline-title">✨ 間違い・自信なし（△）の問題は0件です！</div>
+          <p class="empty-inline-desc">
+            今回のセッションは全問自信を持って正解できました。この調子で他の単元や特訓も進めましょう。
+          </p>
+        </div>
+      `;
 
   container.innerHTML = `
     <div class="result-summary-card">
@@ -716,10 +1239,18 @@ export function renderResultView(container, summary) {
       <div class="result-score-big">${summary.correctCount} / ${summary.total} 問正解</div>
       <div class="result-stats-row">
         <span>正答率: <strong>${summary.accuracy}%</strong></span>
+        ${
+          summary.unsureCount > 0
+            ? `<span>自信なし（△）: <strong>${summary.unsureCount}問</strong></span>`
+            : ""
+        }
         <span>所要時間: <strong>${escapeHtml(formatDuration(summary.elapsedSec))}</strong></span>
       </div>
+
+      ${retryWeakHtml}
+
       <div class="start-actions">
-        <button type="button" class="btn btn-primary" data-action="retry-session" id="btn-retry-session">
+        <button type="button" class="btn btn-secondary" data-action="retry-session" id="btn-retry-session">
           同じ問題をもう一度解く
         </button>
         <button type="button" class="btn btn-secondary" data-action="go-home" id="btn-result-home">

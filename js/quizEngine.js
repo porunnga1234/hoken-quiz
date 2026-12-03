@@ -224,15 +224,290 @@ export function createQuizSession(questions, options = {}) {
 export function summarizeSession(session) {
   const total = session.questions.length;
   const correctCount = session.records.filter((r) => r.result.isCorrect).length;
+  const unsureCount = session.records.filter(
+    (r) => r.result.isCorrect && r.confidence === "unsure"
+  ).length;
   const accuracy = total > 0 ? Math.round((correctCount / total) * 100) : 0;
   const endMs = session.finishedAt || Date.now();
   const elapsedSec = Math.max(1, Math.round((endMs - session.startedAt) / 1000));
+  const retryTargetQuestions = session.records
+    .filter((r) => !r.result.isCorrect || r.confidence === "unsure")
+    .map((r) => r.question);
 
   return {
     total,
     correctCount,
+    unsureCount,
     accuracy,
     elapsedSec,
     records: session.records,
+    retryTargetQuestions,
   };
 }
+
+/**
+ * 保健特訓モード用 5大タグ定義
+ */
+export const SPECIAL_TRAINING_TAGS = [
+  "特訓:数値・基準",
+  "特訓:汚染物質",
+  "特訓:法律・制度",
+  "特訓:グラフ・統計",
+  "特訓:対応・分類",
+];
+
+/**
+ * タグごとのフォールバック判定（sample_questions.json 等、特訓:* タグ未付与データ用）
+ */
+const TRAINING_TAG_FALLBACKS = {
+  "特訓:数値・基準": {
+    types: ["multi_blank"],
+    tagPattern: /数値|基準|過労死|ライン|上限|時間/,
+  },
+  "特訓:汚染物質": {
+    types: [],
+    tagPattern: /汚染|大気|水質|土壌|PM2\.5|SPM|オキシダント/i,
+  },
+  "特訓:法律・制度": {
+    types: [],
+    tagPattern: /法律|制度|義務|改革|法/,
+  },
+  "特訓:グラフ・統計": {
+    types: ["true_false"],
+    tagPattern: /グラフ|統計|調査|割合|推移/,
+  },
+  "特訓:対応・分類": {
+    types: ["matching"],
+    tagPattern: /表暗記|対応|分類|組み合わせ/,
+  },
+};
+
+/**
+ * 保健専用・3大特訓カード定義
+ */
+export const SPECIAL_TRAININGS = [
+  {
+    id: "numbers",
+    title: "数値・基準値スパルタ",
+    subtitle: "過労死ライン・環境基準・法定数値などを集中的に攻略",
+    tags: ["特訓:数値・基準"],
+  },
+  {
+    id: "pollutants",
+    title: "汚染物質 × 健康影響",
+    subtitle: "汚染物質の特徴・健康影響の対応と分類を徹底整理",
+    tags: ["特訓:汚染物質", "特訓:対応・分類"],
+  },
+  {
+    id: "laws_graphs",
+    title: "法律・制度・グラフ正誤",
+    subtitle: "働き方改革・法改正・統計グラフの正誤ひっかけ対策",
+    tags: ["特訓:法律・制度", "特訓:グラフ・統計"],
+  },
+];
+
+/**
+ * デッキ全体が明示的な「特訓:*」タグを持つか判定する
+ * @param {object[]} questions
+ * @returns {boolean}
+ */
+export function hasExplicitTrainingTags(questions) {
+  return (questions || []).some(
+    (q) =>
+      Array.isArray(q.tags) &&
+      q.tags.some((t) => typeof t === "string" && t.startsWith("特訓:"))
+  );
+}
+
+/**
+ * 単一の特訓タグに問題が一致するか判定する
+ * @param {object} question
+ * @param {string} trainingTag
+ * @param {boolean} useStrictTags
+ * @returns {boolean}
+ */
+export function matchesTrainingTag(question, trainingTag, useStrictTags) {
+  const tags = Array.isArray(question.tags) ? question.tags : [];
+  if (tags.includes(trainingTag)) return true;
+  if (useStrictTags) return false;
+
+  const fallback = TRAINING_TAG_FALLBACKS[trainingTag];
+  if (!fallback) return false;
+  if (fallback.types.includes(question.type)) return true;
+  return tags.some((t) => fallback.tagPattern.test(String(t)));
+}
+
+/**
+ * 保健3大特訓の対象問題を抽出する
+ * @param {object[]} questions
+ * @param {string} trainingId
+ * @returns {object[]}
+ */
+export function getSpecialTrainingQuestions(questions, trainingId) {
+  const training = SPECIAL_TRAININGS.find((t) => t.id === trainingId);
+  if (!training || !Array.isArray(questions)) return [];
+
+  const strict = hasExplicitTrainingTags(questions);
+  return questions.filter((q) =>
+    training.tags.some((tag) => matchesTrainingTag(q, tag, strict))
+  );
+}
+
+/**
+ * 習熟度ステータスを安全に取得する
+ * @param {Record<string, object>} progressMap
+ * @param {string} questionId
+ * @returns {"unanswered" | "weak" | "learning" | "mastered"}
+ */
+export function getStatusForQuestion(progressMap, questionId) {
+  const entry = progressMap?.[questionId];
+  return entry?.status || "unanswered";
+}
+
+/**
+ * 今日の復習対象（weak または nextReviewAt 到来）か判定する
+ * @param {object | undefined} progressEntry
+ * @param {Date} [now]
+ * @returns {boolean}
+ */
+export function isQuestionDueForReview(progressEntry, now = new Date()) {
+  if (!progressEntry || progressEntry.status === "unanswered") return false;
+  if (progressEntry.status === "weak") return true;
+  if (!progressEntry.nextReviewAt) return false;
+  const dueMs = Date.parse(progressEntry.nextReviewAt);
+  return !Number.isNaN(dueMs) && dueMs <= now.getTime();
+}
+
+/**
+ * 「今日の復習」対象問題を優先度順（苦手・誤答多い順 → 復習期限到来順）に抽出する
+ * @param {object[]} questions
+ * @param {Record<string, object>} progressMap
+ * @param {Date} [now]
+ * @returns {object[]}
+ */
+export function getReviewQuestions(questions, progressMap, now = new Date()) {
+  if (!Array.isArray(questions)) return [];
+  const targets = questions.filter((q) => isQuestionDueForReview(progressMap?.[q.id], now));
+
+  return targets.sort((a, b) => {
+    const pa = progressMap?.[a.id] || {};
+    const pb = progressMap?.[b.id] || {};
+    const aWeak = pa.status === "weak" ? 0 : 1;
+    const bWeak = pb.status === "weak" ? 0 : 1;
+    if (aWeak !== bWeak) return aWeak - bWeak;
+
+    if (aWeak === 0) {
+      const wrongDiff = (pb.wrongCount || 0) - (pa.wrongCount || 0);
+      if (wrongDiff !== 0) return wrongDiff;
+    }
+
+    const aTime = Date.parse(pa.nextReviewAt || pa.lastAnsweredAt || 0) || 0;
+    const bTime = Date.parse(pb.nextReviewAt || pb.lastAnsweredAt || 0) || 0;
+    return aTime - bTime;
+  });
+}
+
+/**
+ * 難易度フィルタ用正規化（standard / normal を同一視）
+ * @param {string | undefined} difficulty
+ * @returns {string}
+ */
+function normalizeDifficultyKey(difficulty) {
+  if (!difficulty || difficulty === "normal") return "standard";
+  return difficulty;
+}
+
+/**
+ * 詳細フィルタ条件に基づいて問題リストを抽出する
+ * @param {object[]} questions
+ * @param {Record<string, object>} progressMap
+ * @param {object} criteria
+ * @returns {object[]}
+ */
+export function filterQuestions(questions, progressMap, criteria) {
+  if (!Array.isArray(questions)) return [];
+
+  const unitSet = new Set(criteria.unitIds || []);
+  const typeSet = new Set(criteria.types || []);
+  const trainingTags = Array.isArray(criteria.trainingTags) ? criteria.trainingTags : [];
+  const mastery = criteria.mastery || "all";
+  const difficulty = criteria.difficulty || "all";
+  const strictTrainingTags = hasExplicitTrainingTags(questions);
+
+  const matched = questions.filter((q) => {
+    if (!unitSet.has(q.unitId)) return false;
+    if (!typeSet.has(q.type)) return false;
+
+    if (trainingTags.length > 0) {
+      const tagHit = trainingTags.some((tag) => matchesTrainingTag(q, tag, strictTrainingTags));
+      if (!tagHit) return false;
+    }
+
+    if (difficulty !== "all") {
+      if (normalizeDifficultyKey(q.difficulty) !== normalizeDifficultyKey(difficulty)) {
+        return false;
+      }
+    }
+
+    const entry = progressMap?.[q.id];
+    const status = entry?.status || "unanswered";
+    if (mastery === "unanswered" && status !== "unanswered") return false;
+    if (mastery === "weak" && status !== "weak") return false;
+    if (mastery === "not_mastered" && status === "mastered") return false;
+    if (mastery === "bookmarked" && !entry?.bookmarked) return false;
+
+    return true;
+  });
+
+  const ordered = criteria.order === "random" ? shuffleArray(matched) : matched;
+  if (criteria.limit && criteria.limit !== "all") {
+    const maxCount = Number(criteria.limit);
+    if (Number.isFinite(maxCount) && maxCount > 0) {
+      return ordered.slice(0, maxCount);
+    }
+  }
+  return ordered;
+}
+
+/**
+ * 問題リスト全体の習熟度サマリーを集計する
+ * @param {object[]} questions
+ * @param {Record<string, object>} progressMap
+ * @param {Date} [now]
+ */
+export function computeProgressSummary(questions, progressMap, now = new Date()) {
+  const list = Array.isArray(questions) ? questions : [];
+  let mastered = 0;
+  let learning = 0;
+  let weak = 0;
+  let unanswered = 0;
+  let bookmarked = 0;
+  let dueCount = 0;
+
+  for (const q of list) {
+    const entry = progressMap?.[q.id];
+    const status = entry?.status || "unanswered";
+    if (status === "mastered") mastered += 1;
+    else if (status === "learning") learning += 1;
+    else if (status === "weak") weak += 1;
+    else unanswered += 1;
+
+    if (entry?.bookmarked) bookmarked += 1;
+    if (isQuestionDueForReview(entry, now)) dueCount += 1;
+  }
+
+  const total = list.length;
+  const masteryRate = total > 0 ? Math.round((mastered / total) * 100) : 0;
+
+  return {
+    total,
+    mastered,
+    learning,
+    weak,
+    unanswered,
+    bookmarked,
+    dueCount,
+    masteryRate,
+  };
+}
+
