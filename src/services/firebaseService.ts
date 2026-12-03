@@ -220,6 +220,7 @@ function normalizeRoom(raw: unknown): BattleRoom | null {
     status: r.status ?? 'waiting',
     isPublic: r.isPublic !== false,
     scope: r.scope ?? 'all',
+    maxPlayers: typeof r.maxPlayers === 'number' && r.maxPlayers >= 2 ? r.maxPlayers : 8,
     timeLimitSec: typeof r.timeLimitSec === 'number' && r.timeLimitSec >= 5 ? r.timeLimitSec : 15,
     questionIds: Array.isArray(r.questionIds) ? r.questionIds : [],
     currentQuestionIndex: r.currentQuestionIndex ?? 0,
@@ -279,6 +280,7 @@ export async function createBattleRoom(params: {
   isPublic?: boolean;
   roomName?: string;
   timeLimitSec?: number;
+  maxPlayers?: number;
 }): Promise<{ roomCode: string; uid: string }> {
   const db = ensureDatabase();
   const uid = await withTimeout(resolvePlayerUid(), 6000, '認証');
@@ -294,6 +296,7 @@ export async function createBattleRoom(params: {
       const hostName = params.playerName.trim() || 'ホスト';
       const roomName = (params.roomName ?? '').trim().slice(0, 24) || `${hostName}の部屋`;
       const timeLimitSec = params.timeLimitSec && params.timeLimitSec >= 5 ? params.timeLimitSec : 15;
+      const maxPlayers = params.maxPlayers && params.maxPlayers >= 2 ? params.maxPlayers : 8;
 
       const room: BattleRoom = {
         roomCode,
@@ -301,6 +304,7 @@ export async function createBattleRoom(params: {
         status: 'waiting',
         isPublic: params.isPublic !== false,
         scope: params.scope,
+        maxPlayers,
         timeLimitSec,
         questionIds: params.questionIds,
         currentQuestionIndex: 0,
@@ -348,13 +352,72 @@ export async function deleteBattleRoom(roomCode: string): Promise<void> {
   }
 }
 
-export async function cancelRoomOnDisconnect(roomCode: string): Promise<void> {
+export async function leaveBattleRoomAsGuest(roomCode: string, uid: string): Promise<void> {
+  if (!roomCode || roomCode === 'CPU-SIM' || !uid) return;
+  try {
+    const db = ensureDatabase();
+    const playerRef = ref(db, `battle_rooms/${roomCode}/players/${uid}`);
+    await onDisconnect(playerRef).cancel().catch(() => {});
+    await remove(playerRef);
+  } catch {
+    // ignore
+  }
+}
+
+export async function cancelRoomOnDisconnect(roomCode: string, uid?: string): Promise<void> {
   if (!roomCode || roomCode === 'CPU-SIM') return;
   try {
     const db = ensureDatabase();
-    await onDisconnect(ref(db, `battle_rooms/${roomCode}`)).cancel();
+    await onDisconnect(ref(db, `battle_rooms/${roomCode}`)).cancel().catch(() => {});
+    if (uid) {
+      await onDisconnect(ref(db, `battle_rooms/${roomCode}/players/${uid}`)).cancel().catch(() => {});
+    }
   } catch {
     // ignore
+  }
+}
+
+export async function startBattleRoom(params: {
+  roomCode: string;
+  hostUid: string;
+}): Promise<void> {
+  const db = ensureDatabase();
+  const roomRef = ref(db, `battle_rooms/${params.roomCode}`);
+
+  let startError: string | null = null;
+  try {
+    await withTimeout(
+      runTransaction(roomRef, (currentRaw) => {
+        const room = normalizeRoom(currentRaw);
+        if (!room) {
+          startError = 'ルームが見つかりません。';
+          return currentRaw;
+        }
+        if (room.hostUid !== params.hostUid) {
+          startError = 'ホストのみ対戦を開始できます。';
+          return currentRaw;
+        }
+        if (room.status !== 'waiting') {
+          return currentRaw;
+        }
+        const now = Date.now();
+        return {
+          ...room,
+          status: 'playing' as RoomStatus,
+          currentQuestionIndex: 0,
+          questionStartedAt: now,
+          updatedAt: now,
+        };
+      }),
+      8000,
+      '対戦開始'
+    );
+  } catch (err) {
+    throw formatFirebaseError(err);
+  }
+
+  if (startError) {
+    throw new Error(startError);
   }
 }
 
@@ -363,58 +426,71 @@ export async function joinBattleRoom(params: {
   playerName: string;
 }): Promise<{ roomCode: string; uid: string }> {
   const db = ensureDatabase();
-  const uid = await resolvePlayerUid();
+  const uid = await withTimeout(resolvePlayerUid(), 6000, '認証');
   const normalizedCode = params.roomCode.trim().toUpperCase();
   if (!normalizedCode) {
     throw new Error('ルームコードを入力してください。');
   }
 
   const roomRef = ref(db, `battle_rooms/${normalizedCode}`);
-  const existingSnap = await get(roomRef);
+  const existingSnap = await withTimeout(get(roomRef), 8000, 'ルーム確認');
   if (!existingSnap.exists()) {
     throw new Error(`ルーム「${normalizedCode}」が見つかりません。`);
   }
 
   let joinError: string | null = null;
-  await runTransaction(roomRef, (currentRaw) => {
-    const room = normalizeRoom(currentRaw);
-    if (!room) {
-      joinError = `ルーム「${normalizedCode}」が見つかりません。`;
-      return currentRaw;
-    }
-    if (room.players[uid]) {
-      return room;
-    }
-    if (room.status !== 'waiting' || room.guestUid) {
-      joinError = 'このルームはすでに対戦中または満員です。';
-      return currentRaw;
-    }
-    const now = Date.now();
-    return {
-      ...room,
-      guestUid: uid,
-      status: 'playing' as RoomStatus,
-      currentQuestionIndex: 0,
-      questionStartedAt: now,
-      updatedAt: now,
-      players: {
-        ...room.players,
-        [uid]: {
-          uid,
-          name: params.playerName.trim() || 'チャレンジャー',
-          score: 0,
-          correctCount: 0,
-          answeredUpTo: -1,
-          answers: {},
-          connectedAt: now,
-        },
-      },
-    };
-  });
+  try {
+    await withTimeout(
+      runTransaction(roomRef, (currentRaw) => {
+        const room = normalizeRoom(currentRaw);
+        if (!room) {
+          joinError = `ルーム「${normalizedCode}」が見つかりません。`;
+          return currentRaw;
+        }
+        if (room.players[uid]) {
+          return room;
+        }
+        if (room.status !== 'waiting') {
+          joinError = 'このルームはすでに対戦が開始されています。';
+          return currentRaw;
+        }
+        const currentCount = Object.keys(room.players).length;
+        if (currentCount >= room.maxPlayers) {
+          joinError = `このルームは満員（${room.maxPlayers}人）です。`;
+          return currentRaw;
+        }
+        const now = Date.now();
+        return {
+          ...room,
+          updatedAt: now,
+          players: {
+            ...room.players,
+            [uid]: {
+              uid,
+              name: params.playerName.trim() || 'チャレンジャー',
+              score: 0,
+              correctCount: 0,
+              answeredUpTo: -1,
+              answers: {},
+              connectedAt: now,
+            },
+          },
+        };
+      }),
+      8000,
+      'ルーム参加'
+    );
+  } catch (err) {
+    throw formatFirebaseError(err);
+  }
 
   if (joinError) {
     throw new Error(joinError);
   }
+
+  // Auto-remove guest from waiting room if they disconnect before start
+  const playerRef = ref(db, `battle_rooms/${normalizedCode}/players/${uid}`);
+  void onDisconnect(playerRef).remove();
 
   return { roomCode: normalizedCode, uid };
 }
@@ -465,7 +541,7 @@ export function subscribePublicRooms(
           r.roomCode &&
           r.status === 'waiting' &&
           r.isPublic !== false &&
-          !r.guestUid &&
+          Object.keys(r.players).length < r.maxPlayers &&
           r.createdAt > twoHoursAgo
         ) {
           list.push(r);

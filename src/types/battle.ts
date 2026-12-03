@@ -38,6 +38,7 @@ export interface BattleRoom {
   status: RoomStatus;
   isPublic: boolean;
   scope: BattleScope;
+  maxPlayers: number;
   timeLimitSec: number;
   questionIds: string[];
   currentQuestionIndex: number;

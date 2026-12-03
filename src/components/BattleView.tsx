@@ -7,6 +7,7 @@ import {
   Crown,
   Flame,
   LogOut,
+  Play,
   PlusCircle,
   SlidersHorizontal,
   Swords,
@@ -21,6 +22,8 @@ import {
   forceAdvanceBattleQuestion,
   getOrCreateClientUid,
   joinBattleRoom,
+  leaveBattleRoomAsGuest,
+  startBattleRoom,
   subscribeBattleRoom,
   subscribePublicRooms,
   submitBattleAnswer,
@@ -75,6 +78,14 @@ function pickBattleQuestions(scope: BattleScope, count = 8): string[] {
   return copy.slice(0, Math.min(count, copy.length)).map((q) => q.id);
 }
 
+function sortPlayersByRank(players: BattlePlayer[]): BattlePlayer[] {
+  return [...players].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (b.correctCount !== a.correctCount) return b.correctCount - a.correctCount;
+    return a.connectedAt - b.connectedAt;
+  });
+}
+
 export function BattleView({
   nickname,
   onChangeNickname,
@@ -87,11 +98,12 @@ export function BattleView({
   const [scope, setScope] = useState<BattleScope>('all');
   const [questionCount, setQuestionCount] = useState<number>(8);
   const [timeLimitSec, setTimeLimitSec] = useState<number>(15);
+  const [maxPlayers, setMaxPlayers] = useState<number>(8);
   const [isPublic, setIsPublic] = useState(true);
 
   const [joinCode, setJoinCode] = useState(initialRoomCode);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [loadingAction, setLoadingAction] = useState<'create' | 'join' | null>(null);
+  const [loadingAction, setLoadingAction] = useState<'create' | 'join' | 'start' | null>(null);
 
   const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
   const [myUid, setMyUid] = useState<string>('');
@@ -121,9 +133,15 @@ export function BattleView({
     const unsub = subscribeBattleRoom(
       activeRoomCode,
       (updated) => {
+        if (!updated) {
+          setRoom(null);
+          setActiveRoomCode(null);
+          setErrorMsg('ホストがルームを解散しました。');
+          return;
+        }
         setRoom(updated);
-        if (updated && updated.status === 'playing' && updated.hostUid === myUid) {
-          void cancelRoomOnDisconnect(activeRoomCode);
+        if (updated.status === 'playing') {
+          void cancelRoomOnDisconnect(activeRoomCode, myUid);
         }
       },
       (err) => {
@@ -248,6 +266,7 @@ export function BattleView({
         isPublic,
         roomName,
         timeLimitSec,
+        maxPlayers,
       });
       setIsCpuMatch(false);
       setMyUid(res.uid);
@@ -277,6 +296,19 @@ export function BattleView({
     }
   };
 
+  const handleStartRoom = async () => {
+    if (!activeRoomCode || !myUid) return;
+    setErrorMsg(null);
+    setLoadingAction('start');
+    try {
+      await startBattleRoom({ roomCode: activeRoomCode, hostUid: myUid });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingAction(null);
+    }
+  };
+
   const handleStartCpuMatch = () => {
     setErrorMsg(null);
     const qIds = pickBattleQuestions(scope, questionCount);
@@ -288,6 +320,7 @@ export function BattleView({
       status: 'playing',
       isPublic: false,
       scope,
+      maxPlayers: 2,
       timeLimitSec,
       questionIds: qIds,
       currentQuestionIndex: 0,
@@ -381,7 +414,11 @@ export function BattleView({
 
   const handleLeaveRoom = async () => {
     if (!isCpuMatch && room && room.status === 'waiting' && activeRoomCode) {
-      await deleteBattleRoom(activeRoomCode);
+      if (room.hostUid === myUid) {
+        await deleteBattleRoom(activeRoomCode);
+      } else {
+        await leaveBattleRoomAsGuest(activeRoomCode, myUid);
+      }
     }
     setActiveRoomCode(null);
     setRoom(null);
@@ -403,13 +440,18 @@ export function BattleView({
   const formatScope = (sc: BattleScope) =>
     sc === 'ch3' ? '第3章のみ' : sc === 'ch4' ? '第4章のみ' : '第3章・第4章';
 
-  // === 1. Waiting Room ===
+  // === 1. Waiting Room (Multi-player lobby) ===
   if (room && room.status === 'waiting') {
+    const players = Object.values(room.players).sort(
+      (a, b) => a.connectedAt - b.connectedAt
+    );
+    const isHost = room.hostUid === myUid;
+
     return (
       <div className="quiz-container" style={{ display: 'grid', gap: '1rem' }}>
-        <div className="card" style={{ textAlign: 'center', padding: '2rem 1.5rem' }}>
+        <div className="card" style={{ textAlign: 'center', padding: '1.75rem 1.5rem' }}>
           <div style={{ fontSize: '0.88rem', fontWeight: 700, color: 'var(--primary)' }}>
-            対戦相手を待っています...
+            メンバー待機中（{players.length} / {room.maxPlayers}人）
           </div>
           <h2 style={{ margin: '0.3rem 0 0.25rem', fontSize: '1.35rem', fontWeight: 800 }}>
             {room.roomName || '対戦ルーム'}
@@ -420,22 +462,108 @@ export function BattleView({
           </div>
 
           <div className="room-code-display">{room.roomCode}</div>
-          <p style={{ margin: '1rem 0 1.25rem', fontSize: '0.88rem', color: 'var(--text-muted)' }}>
-            友だちにこの6桁のコード（または下の招待リンク）を共有してください。相手が参加すると自動で対戦が始まります。
-          </p>
+
+          {/* Participants list */}
+          <div
+            style={{
+              marginTop: '1.25rem',
+              marginBottom: '1.25rem',
+              textAlign: 'left',
+              background: 'var(--surface-subtle)',
+              borderRadius: 'var(--radius-md)',
+              padding: '0.85rem 1rem',
+              border: '1px solid var(--border)',
+            }}
+          >
+            <div
+              style={{
+                fontSize: '0.8rem',
+                fontWeight: 700,
+                color: 'var(--text-muted)',
+                marginBottom: '0.55rem',
+              }}
+            >
+              参加メンバー（{players.length} / {room.maxPlayers}人）
+            </div>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
+              {players.map((p) => (
+                <div
+                  key={p.uid}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '0.35rem',
+                    padding: '0.35rem 0.7rem',
+                    borderRadius: 'var(--radius-full)',
+                    background: p.uid === myUid ? 'var(--primary-soft)' : 'var(--surface)',
+                    border: `1px solid ${p.uid === myUid ? 'var(--primary)' : 'var(--border)'}`,
+                    fontSize: '0.84rem',
+                    fontWeight: 700,
+                  }}
+                >
+                  {p.uid === room.hostUid && <Crown size={14} color="var(--warning)" />}
+                  <span>{p.name}</span>
+                  {p.uid === myUid && (
+                    <span style={{ fontSize: '0.72rem', color: 'var(--primary-text)' }}>
+                      (あなた)
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div style={{ color: 'var(--danger)', fontSize: '0.85rem', fontWeight: 700, marginBottom: '0.85rem' }}>
+              {errorMsg}
+            </div>
+          )}
 
           <div style={{ display: 'flex', justifyContent: 'center', gap: '0.65rem', flexWrap: 'wrap' }}>
+            {isHost ? (
+              <button
+                type="button"
+                id="btn-host-start-battle"
+                className="btn btn-primary"
+                disabled={players.length < 2 || loadingAction === 'start'}
+                onClick={handleStartRoom}
+              >
+                <Play size={16} />
+                <span>
+                  {loadingAction === 'start'
+                    ? '開始中...'
+                    : players.length < 2
+                    ? '2人以上集まると開始できます'
+                    : `${players.length}人で対戦スタート！`}
+                </span>
+              </button>
+            ) : (
+              <div
+                style={{
+                  fontSize: '0.86rem',
+                  fontWeight: 700,
+                  color: 'var(--primary-text)',
+                  background: 'var(--primary-soft)',
+                  padding: '0.55rem 1rem',
+                  borderRadius: 'var(--radius-md)',
+                }}
+              >
+                ホストが「対戦スタート」を押すのを待っています...
+              </div>
+            )}
+
             <button
               type="button"
-              className="btn btn-primary"
+              className="btn btn-outline"
               onClick={() => handleCopyInvite(room.roomCode)}
             >
               <Copy size={16} />
-              <span>{copiedCode ? '招待リンクをコピーしました！' : '招待リンクをコピー'}</span>
+              <span>{copiedCode ? 'コピーしました！' : '招待リンク'}</span>
             </button>
+
             <button type="button" className="btn btn-outline" onClick={handleLeaveRoom}>
               <LogOut size={16} />
-              <span>キャンセル</span>
+              <span>{isHost ? '部屋を解散' : '退出'}</span>
             </button>
           </div>
         </div>
@@ -445,7 +573,7 @@ export function BattleView({
           title="ルーム内チャット"
           nickname={nickname}
           myUid={myUid}
-          quickPhrases={['待機中です！', 'よろしく！', 'すぐ始めよう！']}
+          quickPhrases={['よろしく！', '準備OK！', 'もうちょっと待って！', 'スタートしよう！']}
           compact
         />
       </div>
@@ -454,15 +582,12 @@ export function BattleView({
 
   // === 2. Playing or Finished ===
   if (room) {
-    const playerList = Object.values(room.players);
-    const me = room.players[myUid] ?? playerList[0];
-    const opponent = playerList.find((p) => p.uid !== me?.uid) ?? null;
+    const rankedPlayers = sortPlayersByRank(Object.values(room.players));
+    const me = room.players[myUid] ?? rankedPlayers[0];
 
     if (room.status === 'finished') {
-      const myScore = me?.score ?? 0;
-      const oppScore = opponent?.score ?? 0;
-      const outcome =
-        myScore > oppScore ? 'win' : myScore < oppScore ? 'lose' : 'draw';
+      const myRank = rankedPlayers.findIndex((p) => p.uid === me?.uid) + 1;
+      const medals = ['🥇', '🥈', '🥉'];
 
       return (
         <div className="quiz-container" style={{ display: 'grid', gap: '1rem' }}>
@@ -475,52 +600,63 @@ export function BattleView({
                 margin: '0 auto 0.85rem',
                 display: 'grid',
                 placeItems: 'center',
-                background:
-                  outcome === 'win'
-                    ? 'var(--warning-soft)'
-                    : outcome === 'draw'
-                    ? 'var(--primary-soft)'
-                    : 'var(--surface-subtle)',
-                color:
-                  outcome === 'win'
-                    ? 'var(--warning)'
-                    : outcome === 'draw'
-                    ? 'var(--primary)'
-                    : 'var(--text-muted)',
+                background: myRank === 1 ? 'var(--warning-soft)' : 'var(--primary-soft)',
+                color: myRank === 1 ? 'var(--warning)' : 'var(--primary)',
               }}
             >
               <Crown size={30} />
             </div>
 
-            <h2 style={{ margin: '0 0 0.3rem', fontSize: '1.6rem', fontWeight: 800 }}>
-              {outcome === 'win'
-                ? 'VICTORY! あなたの勝利！'
-                : outcome === 'lose'
-                ? 'DEFEAT... あと一歩！'
-                : 'DRAW! 引き分け！'}
+            <h2 style={{ margin: '0 0 0.3rem', fontSize: '1.55rem', fontWeight: 800 }}>
+              {myRank === 1
+                ? '🏆 1位！おめでとうございます！'
+                : `${myRank}位 / ${rankedPlayers.length}人中`}
             </h2>
             <p style={{ margin: '0 0 1.4rem', color: 'var(--text-muted)', fontSize: '0.9rem' }}>
               {room.roomName}（全{room.questionIds.length}問・1問{room.timeLimitSec}秒）
             </p>
 
-            <div className="battle-scoreboard" style={{ textAlign: 'left', marginBottom: '1.5rem' }}>
-              <div className="player-panel">
-                <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>{me?.name}</div>
-                <div className="player-score">{myScore} pt</div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-subtle)' }}>
-                  正解 {me?.correctCount ?? 0} / {room.questionIds.length}
-                </div>
-              </div>
-              <div className="vs-badge">FINAL</div>
-              <div className="player-panel right">
-                <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
-                  {opponent?.name ?? '相手'}
-                </div>
-                <div className="player-score">{oppScore} pt</div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--text-subtle)' }}>
-                  正解 {opponent?.correctCount ?? 0} / {room.questionIds.length}
-                </div>
-              </div>
+            {/* Full ranking table */}
+            <div style={{ display: 'grid', gap: '0.5rem', textAlign: 'left', marginBottom: '1.5rem' }}>
+              {rankedPlayers.map((p, idx) => {
+                const isMe = p.uid === me?.uid;
+                return (
+                  <div
+                    key={p.uid}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '0.75rem 1rem',
+                      borderRadius: 'var(--radius-md)',
+                      background: isMe ? 'var(--primary-soft)' : 'var(--surface-subtle)',
+                      border: `1.5px solid ${isMe ? 'var(--primary)' : 'var(--border)'}`,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
+                      <span style={{ fontSize: '1.15rem', fontWeight: 800, minWidth: 28 }}>
+                        {medals[idx] ?? `${idx + 1}位`}
+                      </span>
+                      <div>
+                        <div style={{ fontWeight: 800, fontSize: '0.95rem' }}>
+                          {p.name}
+                          {isMe && (
+                            <span style={{ marginLeft: '0.35rem', fontSize: '0.75rem', color: 'var(--primary-text)' }}>
+                              (あなた)
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
+                          正解 {p.correctCount} / {room.questionIds.length}問
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '1.2rem', fontWeight: 800, color: 'var(--primary)' }}>
+                      {p.score} pt
+                    </div>
+                  </div>
+                );
+              })}
             </div>
 
             <div style={{ display: 'flex', gap: '0.75rem', justifyContent: 'center', flexWrap: 'wrap' }}>
@@ -558,7 +694,7 @@ export function BattleView({
     const qKey = String(qIdx);
     const qObj = questionMap.get(room.questionIds[qIdx]);
     const myAnswer = me?.answers[qKey];
-    const oppAnswer = opponent?.answers[qKey];
+    const answeredCount = rankedPlayers.filter((p) => Boolean(p.answers[qKey])).length;
 
     const elapsedMs = Math.max(0, nowMs - room.questionStartedAt);
     const remainingSec = Math.max(0, Math.ceil((roomTimeLimitMs - elapsedMs) / 1000));
@@ -580,35 +716,66 @@ export function BattleView({
             }}
           >
             <span style={{ fontSize: '0.86rem', fontWeight: 700, color: 'var(--text-muted)' }}>
-              {room.roomName} — 第 {qIdx + 1} 問 / {room.questionIds.length} 問
+              {room.roomName} — 第 {qIdx + 1} 問 / {room.questionIds.length} 問（回答済 {answeredCount}/{rankedPlayers.length}人）
             </span>
-            <button type="button" className="btn btn-outline btn-sm" onClick={handleLeaveRoom}>
-              退出
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+              <span className="vs-badge" style={{ color: remainingSec <= 4 ? 'var(--danger)' : undefined }}>
+                残り {remainingSec}s
+              </span>
+              <button type="button" className="btn btn-outline btn-sm" onClick={handleLeaveRoom}>
+                退出
+              </button>
+            </div>
           </div>
 
-          <div className="battle-scoreboard">
-            <div className="player-panel">
-              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
-                {me?.name}（あなた）
-              </div>
-              <div className="player-score">{me?.score ?? 0} pt</div>
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
-                {myAnswer ? '回答済み ✓' : '回答中...'}
-              </div>
-            </div>
-
-            <div className="vs-badge">{remainingSec}s</div>
-
-            <div className="player-panel right">
-              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>
-                {opponent?.name ?? '相手'}
-              </div>
-              <div className="player-score">{opponent?.score ?? 0} pt</div>
-              <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
-                {oppAnswer ? '回答済み ✓' : '思考中...'}
-              </div>
-            </div>
+          {/* Multi-player real-time leaderboard strip */}
+          <div
+            style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gap: '0.5rem',
+              marginBottom: '0.75rem',
+            }}
+          >
+            {rankedPlayers.map((p, idx) => {
+              const isMe = p.uid === me?.uid;
+              const pAnswered = Boolean(p.answers[qKey]);
+              return (
+                <div
+                  key={p.uid}
+                  style={{
+                    background: isMe ? '#f0fdfa' : 'var(--surface)',
+                    border: `1.5px solid ${isMe ? 'var(--primary)' : 'var(--border)'}`,
+                    borderRadius: 'var(--radius-md)',
+                    padding: '0.55rem 0.75rem',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '0.4rem',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div
+                      style={{
+                        fontSize: '0.8rem',
+                        fontWeight: 700,
+                        whiteSpace: 'nowrap',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {idx + 1}位 {p.name}
+                    </div>
+                    <div style={{ fontSize: '0.7rem', color: pAnswered ? 'var(--success)' : 'var(--text-subtle)' }}>
+                      {pAnswered ? '回答済 ✓' : '思考中...'}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: '0.98rem', fontWeight: 800, color: isMe ? 'var(--primary)' : 'var(--accent)', flexShrink: 0 }}>
+                    {p.score}pt
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div className="progress-bar-track" style={{ marginBottom: '1rem' }}>
@@ -671,8 +838,8 @@ export function BattleView({
                     <CheckCircle2 size={17} />
                     <span>
                       {myAnswer.isCorrect
-                        ? `正解！ +${myAnswer.points}pt`
-                        : '不正解… 相手の回答を待っています'}
+                        ? `正解！ +${myAnswer.points}pt（他メンバーの回答待ち）`
+                        : '不正解… 他メンバーの回答を待っています'}
                     </span>
                   </div>
                   <div style={{ fontSize: '0.86rem', color: 'var(--text-muted)' }}>
@@ -720,7 +887,7 @@ export function BattleView({
         <div
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
             gap: '0.75rem',
           }}
         >
@@ -769,6 +936,33 @@ export function BattleView({
               maxLength={24}
               onChange={(e) => setRoomName(e.target.value)}
             />
+          </div>
+
+          <div>
+            <label
+              htmlFor="battle-max-players"
+              style={{
+                display: 'block',
+                fontSize: '0.75rem',
+                fontWeight: 700,
+                color: 'var(--text-subtle)',
+                marginBottom: '0.25rem',
+              }}
+            >
+              最大人数
+            </label>
+            <select
+              id="battle-max-players"
+              className="input-field"
+              value={maxPlayers}
+              onChange={(e) => setMaxPlayers(Number(e.target.value))}
+            >
+              <option value={2}>2人（1対1）</option>
+              <option value={4}>4人まで</option>
+              <option value={6}>6人まで</option>
+              <option value={8}>8人まで</option>
+              <option value={16}>16人まで</option>
+            </select>
           </div>
 
           <div>
@@ -889,7 +1083,7 @@ export function BattleView({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800 }}>
               <Users size={19} color="var(--primary)" />
-              <span>オンライン対戦（Firebase）</span>
+              <span>オンライン対戦（複数人対応）</span>
             </div>
             <span
               style={{
@@ -958,7 +1152,7 @@ export function BattleView({
                 <span>
                   {loadingAction === 'create'
                     ? 'ルーム作成中...'
-                    : 'この設定で部屋を作る（ホスト）'}
+                    : `この設定で部屋を作る（最大${maxPlayers}人）`}
                 </span>
               </button>
 
@@ -1052,6 +1246,7 @@ export function BattleView({
               <div style={{ display: 'grid', gap: '0.6rem' }}>
                 {publicRooms.map((r) => {
                   const host = r.players[r.hostUid];
+                  const count = Object.keys(r.players).length;
                   return (
                     <div
                       key={r.roomCode}
@@ -1083,6 +1278,19 @@ export function BattleView({
                           >
                             {r.roomCode}
                           </span>
+                          <span
+                            style={{
+                              marginLeft: '0.4rem',
+                              fontSize: '0.73rem',
+                              fontWeight: 700,
+                              color: 'var(--accent)',
+                              background: 'var(--accent-soft)',
+                              padding: '0.1rem 0.45rem',
+                              borderRadius: '6px',
+                            }}
+                          >
+                            {count}/{r.maxPlayers}人
+                          </span>
                         </div>
                         <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)', marginTop: '0.15rem' }}>
                           ホスト：{host?.name ?? 'ホスト'} ／ {formatScope(r.scope)} ／{' '}
@@ -1107,7 +1315,7 @@ export function BattleView({
                           onClick={() => handleJoinRoom(r.roomCode)}
                         >
                           <Swords size={14} />
-                          <span>対戦する</span>
+                          <span>参加する</span>
                         </button>
                       </div>
                     </div>
