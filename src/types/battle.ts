@@ -4,6 +4,8 @@ export type BattleScope = 'all' | 'ch3' | 'ch4';
 
 export type RoomStatus = 'waiting' | 'playing' | 'finished';
 
+export type QuestionPhase = 'answering' | 'review';
+
 export interface ChatMessage {
   id: string;
   uid: string;
@@ -36,6 +38,7 @@ export interface BattleRoom {
   roomCode: string;
   roomName: string;
   status: RoomStatus;
+  questionPhase: QuestionPhase;
   isPublic: boolean;
   scope: BattleScope;
   maxPlayers: number;

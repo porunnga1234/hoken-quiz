@@ -21,6 +21,7 @@ import type {
   BattleScope,
   ChatMessage,
   FirebaseWebConfig,
+  QuestionPhase,
   RoomStatus,
 } from '../types/battle';
 
@@ -218,6 +219,7 @@ function normalizeRoom(raw: unknown): BattleRoom | null {
     roomCode: r.roomCode ?? '',
     roomName: r.roomName ?? '',
     status: r.status ?? 'waiting',
+    questionPhase: r.questionPhase === 'review' ? 'review' : 'answering',
     isPublic: r.isPublic !== false,
     scope: r.scope ?? 'all',
     maxPlayers: typeof r.maxPlayers === 'number' && r.maxPlayers >= 2 ? r.maxPlayers : 8,
@@ -302,6 +304,7 @@ export async function createBattleRoom(params: {
         roomCode,
         roomName,
         status: 'waiting',
+        questionPhase: 'answering',
         isPublic: params.isPublic !== false,
         scope: params.scope,
         maxPlayers,
@@ -672,25 +675,16 @@ export async function submitBattleAnswer(params: {
       playerList.every((p) => Boolean(p.answers[qKey]));
 
     const now = Date.now();
-    let nextStatus: RoomStatus = room.status;
-    let nextIndex = room.currentQuestionIndex;
-    let nextStartedAt = room.questionStartedAt;
+    let nextPhase: QuestionPhase = room.questionPhase;
 
     if (allAnsweredCurrent && room.currentQuestionIndex === params.questionIndex) {
-      if (params.questionIndex + 1 >= room.questionIds.length) {
-        nextStatus = 'finished';
-      } else {
-        nextIndex = params.questionIndex + 1;
-        nextStartedAt = now;
-      }
+      nextPhase = 'review';
     }
 
     return {
       ...room,
       players: updatedPlayers,
-      status: nextStatus,
-      currentQuestionIndex: nextIndex,
-      questionStartedAt: nextStartedAt,
+      questionPhase: nextPhase,
       updatedAt: now,
     };
   });
@@ -707,12 +701,36 @@ export async function forceAdvanceBattleQuestion(params: {
     const room = normalizeRoom(currentRaw);
     if (!room || room.status !== 'playing') return currentRaw;
     if (room.currentQuestionIndex !== params.questionIndex) return currentRaw;
+    if (room.questionPhase !== 'answering') return currentRaw;
+
+    return {
+      ...room,
+      questionPhase: 'review' as QuestionPhase,
+      updatedAt: Date.now(),
+    };
+  });
+}
+
+export async function advanceFromReview(params: {
+  roomCode: string;
+  hostUid: string;
+  questionIndex: number;
+}): Promise<void> {
+  const db = ensureDatabase();
+  const roomRef = ref(db, `battle_rooms/${params.roomCode}`);
+
+  await runTransaction(roomRef, (currentRaw) => {
+    const room = normalizeRoom(currentRaw);
+    if (!room || room.status !== 'playing') return currentRaw;
+    if (room.hostUid !== params.hostUid) return currentRaw;
+    if (room.currentQuestionIndex !== params.questionIndex) return currentRaw;
 
     const now = Date.now();
     const isLast = params.questionIndex + 1 >= room.questionIds.length;
     return {
       ...room,
       status: (isLast ? 'finished' : 'playing') as RoomStatus,
+      questionPhase: 'answering' as QuestionPhase,
       currentQuestionIndex: isLast ? params.questionIndex : params.questionIndex + 1,
       questionStartedAt: now,
       updatedAt: now,

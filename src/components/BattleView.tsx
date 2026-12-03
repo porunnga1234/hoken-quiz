@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowRight,
   Bot,
   CheckCircle2,
   Copy,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { QUESTIONS, UNITS } from '../data/questions';
 import {
+  advanceFromReview,
   cancelRoomOnDisconnect,
   createBattleRoom,
   deleteBattleRoom,
@@ -152,29 +154,31 @@ export function BattleView({
   }, [activeRoomCode, isCpuMatch, myUid]);
 
   useEffect(() => {
-    if (!room || room.status !== 'playing') return;
+    if (!room || room.status !== 'playing' || room.questionPhase !== 'answering') return;
+    setNowMs(Date.now());
     const id = window.setInterval(() => {
       setNowMs(Date.now());
     }, 200);
     return () => window.clearInterval(id);
-  }, [room?.status, room?.currentQuestionIndex]);
+  }, [room?.status, room?.questionPhase, room?.currentQuestionIndex]);
 
   useEffect(() => {
-    if (!room || room.status !== 'playing') return;
+    if (!room || room.status !== 'playing' || room.questionPhase !== 'answering') return;
     const elapsed = nowMs - room.questionStartedAt;
     if (elapsed < roomTimeLimitMs + 600) return;
 
     if (isCpuMatch) {
-      const isLast = room.currentQuestionIndex + 1 >= room.questionIds.length;
       setRoom((prev) => {
-        if (!prev || prev.currentQuestionIndex !== room.currentQuestionIndex) return prev;
+        if (
+          !prev ||
+          prev.currentQuestionIndex !== room.currentQuestionIndex ||
+          prev.questionPhase !== 'answering'
+        ) {
+          return prev;
+        }
         return {
           ...prev,
-          status: isLast ? 'finished' : 'playing',
-          currentQuestionIndex: isLast
-            ? prev.currentQuestionIndex
-            : prev.currentQuestionIndex + 1,
-          questionStartedAt: Date.now(),
+          questionPhase: 'review',
         };
       });
     } else if (room.hostUid === myUid && activeRoomCode) {
@@ -186,7 +190,7 @@ export function BattleView({
   }, [nowMs, room, roomTimeLimitMs, isCpuMatch, myUid, activeRoomCode]);
 
   useEffect(() => {
-    if (!isCpuMatch || !room || room.status !== 'playing') return;
+    if (!isCpuMatch || !room || room.status !== 'playing' || room.questionPhase !== 'answering') return;
     const qIdx = room.currentQuestionIndex;
     const qKey = String(qIdx);
     const cpuPlayer = room.players['cpu_bot'];
@@ -208,7 +212,12 @@ export function BattleView({
       const pts = cpuCorrect ? 100 + Math.round((remaining / roomTimeLimitMs) * 50) : 0;
 
       setRoom((prev) => {
-        if (!prev || prev.status !== 'playing' || prev.currentQuestionIndex !== qIdx) {
+        if (
+          !prev ||
+          prev.status !== 'playing' ||
+          prev.currentQuestionIndex !== qIdx ||
+          prev.questionPhase !== 'answering'
+        ) {
           return prev;
         }
         const prevCpu = prev.players['cpu_bot'];
@@ -230,13 +239,10 @@ export function BattleView({
         };
         const nextPlayers: Record<string, BattlePlayer> = { ...prev.players, cpu_bot: nextCpu };
         const meDone = Boolean(nextPlayers[myUid]?.answers[qKey]);
-        const isLast = qIdx + 1 >= prev.questionIds.length;
         return {
           ...prev,
           players: nextPlayers,
-          status: meDone && isLast ? 'finished' : 'playing',
-          currentQuestionIndex: meDone && !isLast ? qIdx + 1 : qIdx,
-          questionStartedAt: meDone ? Date.now() : prev.questionStartedAt,
+          questionPhase: meDone ? 'review' : 'answering',
         };
       });
     }, delay);
@@ -246,7 +252,7 @@ export function BattleView({
         window.clearTimeout(cpuTimerRef.current);
       }
     };
-  }, [isCpuMatch, room?.status, room?.currentQuestionIndex, roomTimeLimitMs, myUid]);
+  }, [isCpuMatch, room?.status, room?.questionPhase, room?.currentQuestionIndex, roomTimeLimitMs, myUid]);
 
   const questionMap = useMemo(() => {
     const map = new Map<string, QuizQuestion>();
@@ -318,6 +324,7 @@ export function BattleView({
       roomCode: 'CPU-SIM',
       roomName: 'CPU対戦',
       status: 'playing',
+      questionPhase: 'answering',
       isPublic: false,
       scope,
       maxPlayers: 2,
@@ -358,7 +365,7 @@ export function BattleView({
   };
 
   const handleAnswer = async (choiceIndex: number) => {
-    if (!room || room.status !== 'playing') return;
+    if (!room || room.status !== 'playing' || room.questionPhase !== 'answering') return;
     const qIdx = room.currentQuestionIndex;
     const qKey = String(qIdx);
     const me = room.players[myUid];
@@ -375,7 +382,7 @@ export function BattleView({
 
     if (isCpuMatch) {
       setRoom((prev) => {
-        if (!prev || prev.currentQuestionIndex !== qIdx) return prev;
+        if (!prev || prev.currentQuestionIndex !== qIdx || prev.questionPhase !== 'answering') return prev;
         const prevMe = prev.players[myUid];
         if (!prevMe || prevMe.answers[qKey]) return prev;
         const nextMe = {
@@ -390,13 +397,10 @@ export function BattleView({
         };
         const nextPlayers: Record<string, BattlePlayer> = { ...prev.players, [myUid]: nextMe };
         const cpuDone = Boolean(nextPlayers['cpu_bot']?.answers[qKey]);
-        const isLast = qIdx + 1 >= prev.questionIds.length;
         return {
           ...prev,
           players: nextPlayers,
-          status: cpuDone && isLast ? 'finished' : 'playing',
-          currentQuestionIndex: cpuDone && !isLast ? qIdx + 1 : qIdx,
-          questionStartedAt: cpuDone ? Date.now() : prev.questionStartedAt,
+          questionPhase: cpuDone ? 'review' : 'answering',
         };
       });
     } else if (activeRoomCode) {
@@ -408,6 +412,31 @@ export function BattleView({
         isCorrect,
         points,
         elapsedMs,
+      });
+    }
+  };
+
+  const handleAdvanceFromReview = async () => {
+    if (!room || room.status !== 'playing') return;
+    const qIdx = room.currentQuestionIndex;
+    const isLast = qIdx + 1 >= room.questionIds.length;
+
+    if (isCpuMatch) {
+      setRoom((prev) => {
+        if (!prev || prev.currentQuestionIndex !== qIdx) return prev;
+        return {
+          ...prev,
+          status: isLast ? 'finished' : 'playing',
+          questionPhase: 'answering',
+          currentQuestionIndex: isLast ? prev.currentQuestionIndex : qIdx + 1,
+          questionStartedAt: Date.now(),
+        };
+      });
+    } else if (activeRoomCode && room.hostUid === myUid) {
+      await advanceFromReview({
+        roomCode: activeRoomCode,
+        hostUid: myUid,
+        questionIndex: qIdx,
       });
     }
   };
@@ -694,11 +723,18 @@ export function BattleView({
     const qKey = String(qIdx);
     const qObj = questionMap.get(room.questionIds[qIdx]);
     const myAnswer = me?.answers[qKey];
+    const isReview = room.questionPhase === 'review';
+    const isHostOrCpu = isCpuMatch || room.hostUid === myUid;
+    const isLastQuestion = qIdx + 1 >= room.questionIds.length;
     const answeredCount = rankedPlayers.filter((p) => Boolean(p.answers[qKey])).length;
 
     const elapsedMs = Math.max(0, nowMs - room.questionStartedAt);
-    const remainingSec = Math.max(0, Math.ceil((roomTimeLimitMs - elapsedMs) / 1000));
-    const timerPercent = Math.max(0, Math.min(100, ((roomTimeLimitMs - elapsedMs) / roomTimeLimitMs) * 100));
+    const remainingSec = isReview
+      ? 0
+      : Math.max(0, Math.ceil((roomTimeLimitMs - elapsedMs) / 1000));
+    const timerPercent = isReview
+      ? 0
+      : Math.max(0, Math.min(100, ((roomTimeLimitMs - elapsedMs) / roomTimeLimitMs) * 100));
 
     const { choices, correctIndex } = qObj
       ? getBattleChoices(qObj)
@@ -719,8 +755,8 @@ export function BattleView({
               {room.roomName} — 第 {qIdx + 1} 問 / {room.questionIds.length} 問（回答済 {answeredCount}/{rankedPlayers.length}人）
             </span>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-              <span className="vs-badge" style={{ color: remainingSec <= 4 ? 'var(--danger)' : undefined }}>
-                残り {remainingSec}s
+              <span className="vs-badge" style={{ color: remainingSec <= 4 && !isReview ? 'var(--danger)' : undefined }}>
+                {isReview ? '解説タイム' : `残り ${remainingSec}s`}
               </span>
               <button type="button" className="btn btn-outline btn-sm" onClick={handleLeaveRoom}>
                 退出
@@ -739,7 +775,7 @@ export function BattleView({
           >
             {rankedPlayers.map((p, idx) => {
               const isMe = p.uid === me?.uid;
-              const pAnswered = Boolean(p.answers[qKey]);
+              const pAns = p.answers[qKey];
               return (
                 <div
                   key={p.uid}
@@ -766,8 +802,28 @@ export function BattleView({
                     >
                       {idx + 1}位 {p.name}
                     </div>
-                    <div style={{ fontSize: '0.7rem', color: pAnswered ? 'var(--success)' : 'var(--text-subtle)' }}>
-                      {pAnswered ? '回答済 ✓' : '思考中...'}
+                    <div
+                      style={{
+                        fontSize: '0.7rem',
+                        color: isReview
+                          ? pAns?.isCorrect
+                            ? 'var(--success)'
+                            : 'var(--danger)'
+                          : pAns
+                          ? 'var(--success)'
+                          : 'var(--text-subtle)',
+                        fontWeight: isReview ? 700 : 500,
+                      }}
+                    >
+                      {isReview
+                        ? pAns
+                          ? pAns.isCorrect
+                            ? `正解 +${pAns.points}pt`
+                            : '不正解'
+                          : '時間切れ'
+                        : pAns
+                        ? '回答済 ✓'
+                        : '思考中...'}
                     </div>
                   </div>
                   <div style={{ fontSize: '0.98rem', fontWeight: 800, color: isMe ? 'var(--primary)' : 'var(--accent)', flexShrink: 0 }}>
@@ -804,16 +860,16 @@ export function BattleView({
               <div className="choices-list">
                 {choices.map((choice, idx) => {
                   let cls = 'choice-btn';
-                  if (myAnswer) {
+                  if (myAnswer || isReview) {
                     if (idx === correctIndex) cls += ' correct';
-                    else if (idx === myAnswer.choiceIndex) cls += ' wrong';
+                    else if (myAnswer && idx === myAnswer.choiceIndex) cls += ' wrong';
                   }
                   return (
                     <button
                       key={idx}
                       type="button"
                       className={cls}
-                      disabled={Boolean(myAnswer)}
+                      disabled={Boolean(myAnswer) || isReview}
                       onClick={() => handleAnswer(idx)}
                     >
                       <span className="choice-label">{CHOICE_LABELS[idx]}</span>
@@ -823,28 +879,69 @@ export function BattleView({
                 })}
               </div>
 
-              {myAnswer && (
-                <div className={`explanation-box ${myAnswer.isCorrect ? '' : 'is-wrong'}`}>
+              {(myAnswer || isReview) && (
+                <div className={`explanation-box ${myAnswer?.isCorrect ? '' : 'is-wrong'}`}>
                   <div
                     style={{
                       display: 'flex',
                       alignItems: 'center',
                       gap: '0.45rem',
                       fontWeight: 800,
-                      marginBottom: '0.25rem',
-                      color: myAnswer.isCorrect ? 'var(--success)' : 'var(--danger)',
+                      marginBottom: '0.35rem',
+                      color: myAnswer?.isCorrect ? 'var(--success)' : 'var(--danger)',
                     }}
                   >
                     <CheckCircle2 size={17} />
                     <span>
-                      {myAnswer.isCorrect
-                        ? `正解！ +${myAnswer.points}pt（他メンバーの回答待ち）`
-                        : '不正解… 他メンバーの回答を待っています'}
+                      {myAnswer
+                        ? myAnswer.isCorrect
+                          ? `正解！ +${myAnswer.points}pt`
+                          : '不正解…'
+                        : '時間切れ…'}
+                      {!isReview && '（他のメンバーの回答を待っています）'}
                     </span>
                   </div>
-                  <div style={{ fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+                  <div style={{ fontSize: '0.9rem', color: 'var(--text)', lineHeight: 1.6 }}>
                     {qObj.explanation}
                   </div>
+                  {qObj.sourceRef && (
+                    <div style={{ fontSize: '0.76rem', color: 'var(--text-subtle)', marginTop: '0.35rem' }}>
+                      出典：{qObj.sourceRef}
+                    </div>
+                  )}
+
+                  {isReview && (
+                    <div
+                      style={{
+                        marginTop: '0.95rem',
+                        display: 'flex',
+                        justifyContent: 'flex-end',
+                        alignItems: 'center',
+                      }}
+                    >
+                      {isHostOrCpu ? (
+                        <button
+                          type="button"
+                          id="btn-next-after-review"
+                          className="btn btn-primary"
+                          onClick={handleAdvanceFromReview}
+                        >
+                          <span>{isLastQuestion ? '結果を見る' : '次の問題へ'}</span>
+                          <ArrowRight size={16} />
+                        </button>
+                      ) : (
+                        <span
+                          style={{
+                            fontSize: '0.84rem',
+                            fontWeight: 700,
+                            color: 'var(--primary-text)',
+                          }}
+                        >
+                          ホストが「{isLastQuestion ? '結果を見る' : '次の問題へ'}」を押すのを待っています...
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
