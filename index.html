@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>高校保健 定期テスト対策アプリ</title>
+  <meta name="description" content="高校保健（第3章・第4章）の定期テスト対策Web学習アプリ。4択・複数穴埋め・正誤判定・用語記述・複数選択の5形式に対応。">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=Noto+Sans+JP:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="app-header" id="app-header">
+      <div class="header-inner">
+        <button type="button" class="brand-button" id="btn-header-home" aria-label="ホームへ戻る">
+          <span class="brand-badge">保健</span>
+          <span class="brand-title">定期テスト対策</span>
+        </button>
+        <div class="header-controls">
+          <button type="button" class="icon-toggle-btn" id="btn-sound-toggle" aria-pressed="true" title="効果音 ON/OFF">
+            <span class="sound-icon" id="sound-icon" aria-hidden="true">🔊</span>
+            <span class="sound-label" id="sound-label">音 ON</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="app-main" id="app-main">
+      <!-- 読み込み・エラー表示ビュー -->
+      <section id="view-status" class="view is-active" aria-live="polite">
+        <div class="status-card" id="status-container">
+          <p class="status-message">問題データを読み込んでいます…</p>
+        </div>
+      </section>
+
+      <!-- ホーム画面ビュー -->
+      <section id="view-home" class="view" hidden aria-labelledby="home-deck-title">
+        <div id="home-container"></div>
+      </section>
+
+      <!-- クイズプレイ画面ビュー -->
+      <section id="view-quiz" class="view" hidden aria-label="問題演習">
+        <div id="quiz-container"></div>
+      </section>
+
+      <!-- 結果画面ビュー -->
+      <section id="view-result" class="view" hidden aria-labelledby="result-heading">
+        <div id="result-container"></div>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
