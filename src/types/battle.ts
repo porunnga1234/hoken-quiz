@@ -27,6 +27,7 @@ export interface BattlePlayer {
 export interface BattleRoom {
   roomCode: string;
   status: RoomStatus;
+  isPublic?: boolean;
   scope: BattleScope;
   questionIds: string[];
   currentQuestionIndex: number;

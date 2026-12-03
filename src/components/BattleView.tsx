@@ -17,6 +17,7 @@ import {
   forceAdvanceBattleQuestion,
   joinBattleRoom,
   subscribeBattleRoom,
+  subscribePublicRooms,
   submitBattleAnswer,
 } from '../services/firebaseService';
 import type { BattlePlayer, BattleRoom, BattleScope } from '../types/battle';
@@ -77,6 +78,7 @@ export function BattleView({
   initialRoomCode = '',
 }: BattleViewProps) {
   const [scope, setScope] = useState<BattleScope>('all');
+  const [isPublic, setIsPublic] = useState(true);
   const [joinCode, setJoinCode] = useState(initialRoomCode);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState<'create' | 'join' | null>(null);
@@ -85,10 +87,22 @@ export function BattleView({
   const [myUid, setMyUid] = useState<string>('');
   const [room, setRoom] = useState<BattleRoom | null>(null);
   const [isCpuMatch, setIsCpuMatch] = useState(false);
+  const [publicRooms, setPublicRooms] = useState<BattleRoom[]>([]);
 
   const [nowMs, setNowMs] = useState(Date.now());
   const [copiedCode, setCopiedCode] = useState(false);
   const cpuTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (activeRoomCode || !firebaseReady) return;
+    const unsub = subscribePublicRooms(
+      (rooms) => setPublicRooms(rooms),
+      () => {
+        // Ignore transient lobby list errors; create/join will surface explicit errors
+      }
+    );
+    return () => unsub();
+  }, [activeRoomCode, firebaseReady]);
 
   useEffect(() => {
     if (!activeRoomCode || isCpuMatch) return;
@@ -215,6 +229,7 @@ export function BattleView({
         scope,
         questionIds: qIds,
         playerName: nickname,
+        isPublic,
       });
       setIsCpuMatch(false);
       setMyUid(res.uid);
@@ -226,12 +241,12 @@ export function BattleView({
     }
   };
 
-  const handleJoinRoom = async () => {
+  const handleJoinRoom = async (targetCode?: string) => {
     setErrorMsg(null);
     setLoadingAction('join');
     try {
       const res = await joinBattleRoom({
-        roomCode: joinCode,
+        roomCode: targetCode ?? joinCode,
         playerName: nickname,
       });
       setIsCpuMatch(false);
@@ -778,6 +793,25 @@ export function BattleView({
             </div>
           ) : (
             <>
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '0.5rem',
+                  fontSize: '0.84rem',
+                  fontWeight: 600,
+                  color: 'var(--text-muted)',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={isPublic}
+                  onChange={(e) => setIsPublic(e.target.checked)}
+                />
+                <span>公開ルームにする（下の待機リストに表示）</span>
+              </label>
+
               <button
                 type="button"
                 id="btn-create-battle-room"
@@ -815,7 +849,7 @@ export function BattleView({
                   id="btn-join-battle-room"
                   className="btn btn-accent"
                   disabled={loadingAction !== null || !joinCode.trim()}
-                  onClick={handleJoinRoom}
+                  onClick={() => handleJoinRoom()}
                   style={{ flexShrink: 0 }}
                 >
                   {loadingAction === 'join' ? '参加中...' : '参加'}
@@ -854,6 +888,91 @@ export function BattleView({
           </button>
         </div>
       </div>
+
+      {firebaseReady && (
+        <div className="card" style={{ marginTop: '1.15rem' }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              marginBottom: '0.75rem',
+            }}
+          >
+            <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 800 }}>
+              公開ルーム一覧（待機中：{publicRooms.length}件）
+            </h3>
+            <span style={{ fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
+              リアルタイム自動更新
+            </span>
+          </div>
+
+          {publicRooms.length === 0 ? (
+            <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
+              現在待機中の公開ルームはありません。「新しく部屋を作る」から公開ルームを作成するとここに表示されます。
+            </p>
+          ) : (
+            <div style={{ display: 'grid', gap: '0.6rem' }}>
+              {publicRooms.map((r) => {
+                const host = r.players[r.hostUid];
+                const scopeLabel =
+                  r.scope === 'ch3'
+                    ? '第3章のみ'
+                    : r.scope === 'ch4'
+                    ? '第4章のみ'
+                    : '第3章・第4章';
+                return (
+                  <div
+                    key={r.roomCode}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      flexWrap: 'wrap',
+                      padding: '0.75rem 0.95rem',
+                      borderRadius: 'var(--radius-md)',
+                      background: 'var(--surface-subtle)',
+                      border: '1px solid var(--border)',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontWeight: 700, fontSize: '0.92rem' }}>
+                        {host?.name ?? 'ホスト'} の部屋
+                        <span
+                          style={{
+                            marginLeft: '0.5rem',
+                            fontSize: '0.75rem',
+                            fontFamily: 'monospace',
+                            color: 'var(--primary-text)',
+                            background: 'var(--primary-soft)',
+                            padding: '0.12rem 0.45rem',
+                            borderRadius: '6px',
+                          }}
+                        >
+                          {r.roomCode}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: '0.78rem', color: 'var(--text-subtle)' }}>
+                        出題範囲：{scopeLabel}（{r.questionIds.length}問）
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={loadingAction !== null}
+                      onClick={() => handleJoinRoom(r.roomCode)}
+                    >
+                      <Swords size={14} />
+                      <span>対戦する</span>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

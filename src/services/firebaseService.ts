@@ -3,7 +3,9 @@ import { getAuth, signInAnonymously } from 'firebase/auth';
 import {
   get,
   getDatabase,
+  limitToLast,
   onValue,
+  query,
   ref,
   runTransaction,
   set,
@@ -205,6 +207,7 @@ function normalizeRoom(raw: unknown): BattleRoom | null {
   return {
     roomCode: r.roomCode ?? '',
     status: r.status ?? 'waiting',
+    isPublic: r.isPublic !== false,
     scope: r.scope ?? 'all',
     questionIds: Array.isArray(r.questionIds) ? r.questionIds : [],
     currentQuestionIndex: r.currentQuestionIndex ?? 0,
@@ -260,6 +263,7 @@ export async function createBattleRoom(params: {
   scope: BattleScope;
   questionIds: string[];
   playerName: string;
+  isPublic?: boolean;
 }): Promise<{ roomCode: string; uid: string }> {
   const db = ensureDatabase();
   const uid = await withTimeout(resolvePlayerUid(), 6000, '認証');
@@ -275,6 +279,7 @@ export async function createBattleRoom(params: {
       const room: BattleRoom = {
         roomCode,
         status: 'waiting',
+        isPublic: params.isPublic !== false,
         scope: params.scope,
         questionIds: params.questionIds,
         currentQuestionIndex: 0,
@@ -385,6 +390,43 @@ export function subscribeBattleRoom(
     },
     (err) => {
       onError(err);
+    }
+  );
+}
+
+export function subscribePublicRooms(
+  onUpdate: (rooms: BattleRoom[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const db = ensureDatabase();
+  const roomsQuery = query(ref(db, 'battle_rooms'), limitToLast(30));
+  return onValue(
+    roomsQuery,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate([]);
+        return;
+      }
+      const rawMap = snap.val() as Record<string, unknown>;
+      const twoHoursAgo = Date.now() - 2 * 60 * 60 * 1000;
+      const list: BattleRoom[] = [];
+      for (const val of Object.values(rawMap)) {
+        const r = normalizeRoom(val);
+        if (
+          r &&
+          r.status === 'waiting' &&
+          r.isPublic !== false &&
+          !r.guestUid &&
+          r.createdAt > twoHoursAgo
+        ) {
+          list.push(r);
+        }
+      }
+      list.sort((a, b) => b.createdAt - a.createdAt);
+      onUpdate(list);
+    },
+    (err) => {
+      onError?.(formatFirebaseError(err));
     }
   );
 }
