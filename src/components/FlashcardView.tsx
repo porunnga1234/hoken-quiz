@@ -1,11 +1,31 @@
 import { useMemo, useState } from 'react';
 import { ArrowLeft, ArrowRight, Bookmark, RotateCw } from 'lucide-react';
 import { QUESTIONS, UNITS } from '../data/questions';
-import type { UserProgressStore } from '../types/quiz';
+import type { QuizQuestion, UserProgressStore } from '../types/quiz';
 
 interface FlashcardViewProps {
   progress: UserProgressStore;
   onToggleBookmark: (questionId: string) => void;
+}
+
+function getCardAnswerSummary(q: QuizQuestion): string {
+  if (q.type === 'single_choice' && q.choices) {
+    const correct = q.choices.find((c) => c.id === q.correctChoiceId);
+    return correct ? `正解：${correct.text}` : '';
+  }
+  if (q.type === 'true_false') {
+    return `正解：${q.answer ? '○（正しい）' : '×（誤り）'}`;
+  }
+  if (q.type === 'short_answer') {
+    return `正解：${String(q.answer ?? '')}`;
+  }
+  if (q.type === 'multi_blank' && q.blanks) {
+    return `正解：${q.blanks.map((b) => b.answer).join(' / ')}`;
+  }
+  if (q.type === 'matching' && q.pairs) {
+    return q.pairs.map((p) => `${p.left} → ${p.right}`).join(' ／ ');
+  }
+  return '';
 }
 
 export function FlashcardView({ progress, onToggleBookmark }: FlashcardViewProps) {
@@ -15,8 +35,8 @@ export function FlashcardView({ progress, onToggleBookmark }: FlashcardViewProps
 
   const cards = useMemo(() => {
     return QUESTIONS.filter((q) => {
-      if (filter === 'ch3') return q.chapter === 3;
-      if (filter === 'ch4') return q.chapter === 4;
+      if (filter === 'ch3') return q.chapterNum === 3;
+      if (filter === 'ch4') return q.chapterNum === 4;
       if (filter === 'bookmarked') return progress.statsByQuestion[q.id]?.bookmarked;
       return true;
     });
@@ -44,7 +64,7 @@ export function FlashcardView({ progress, onToggleBookmark }: FlashcardViewProps
         }}
       >
         <h2 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 800 }}>
-          重要語句 暗記カード
+          要点チェック 暗記カード（全{cards.length}問）
         </h2>
         <div style={{ display: 'flex', gap: '0.4rem', flexWrap: 'wrap' }}>
           {(
@@ -121,27 +141,29 @@ export function FlashcardView({ progress, onToggleBookmark }: FlashcardViewProps
             }}
           >
             <div style={{ marginBottom: '0.85rem' }}>
-              <span className={`chapter-badge ${current.chapter === 4 ? 'ch4' : ''}`}>
-                第{current.chapter}章・
-                {UNITS.find((u) => u.id === current.unit)?.title}
+              <span className={`chapter-badge ${current.chapterNum === 4 ? 'ch4' : ''}`}>
+                第{current.chapterNum}章・
+                {UNITS.find((u) => u.id === current.unitId)?.title}
               </span>
             </div>
 
             {!flipped ? (
               <>
-                <div
-                  style={{
-                    fontSize: '0.78rem',
-                    fontWeight: 700,
-                    color: 'var(--text-subtle)',
-                    marginBottom: '0.4rem',
-                  }}
-                >
-                  重要語句
+                <div style={{ fontSize: '1.08rem', fontWeight: 700, lineHeight: 1.6 }}>
+                  {current.prompt}
                 </div>
-                <div style={{ fontSize: '1.45rem', fontWeight: 800, lineHeight: 1.4 }}>
-                  {current.keyTerm}
-                </div>
+                {current.template && (
+                  <div
+                    style={{
+                      marginTop: '0.75rem',
+                      fontSize: '0.88rem',
+                      color: 'var(--text-muted)',
+                      lineHeight: 1.6,
+                    }}
+                  >
+                    {current.template.replace(/\{\{(\d+)\}\}/g, '（　）')}
+                  </div>
+                )}
                 <div
                   style={{
                     marginTop: '1.25rem',
@@ -154,24 +176,29 @@ export function FlashcardView({ progress, onToggleBookmark }: FlashcardViewProps
                   }}
                 >
                   <RotateCw size={14} />
-                  <span>クリックして解説を見る</span>
+                  <span>クリックして答え・解説を見る</span>
                 </div>
               </>
             ) : (
               <>
                 <div
                   style={{
-                    fontSize: '0.78rem',
-                    fontWeight: 700,
-                    color: 'var(--primary)',
-                    marginBottom: '0.4rem',
+                    fontSize: '0.96rem',
+                    fontWeight: 800,
+                    color: 'var(--primary-text)',
+                    marginBottom: '0.6rem',
                   }}
                 >
-                  {current.keyTerm}
+                  {getCardAnswerSummary(current)}
                 </div>
-                <div style={{ fontSize: '1.05rem', fontWeight: 600, lineHeight: 1.65 }}>
-                  {current.termDefinition}
+                <div style={{ fontSize: '0.92rem', fontWeight: 500, lineHeight: 1.65 }}>
+                  {current.explanation}
                 </div>
+                {current.sourceRef && (
+                  <div style={{ marginTop: '0.65rem', fontSize: '0.76rem', color: 'var(--text-subtle)' }}>
+                    {current.sourceRef}
+                  </div>
+                )}
               </>
             )}
           </div>

@@ -33,10 +33,32 @@ interface BattleViewProps {
 const QUESTION_TIME_MS = 15000;
 const CHOICE_LABELS = ['A', 'B', 'C', 'D'];
 
+function getBattleChoices(q: QuizQuestion): {
+  choices: string[];
+  correctIndex: number;
+} {
+  if (q.type === 'true_false') {
+    return {
+      choices: ['○ 正しい', '× 誤り'],
+      correctIndex: q.answer ? 0 : 1,
+    };
+  }
+  const opts = q.choices ?? [];
+  return {
+    choices: opts.map((o) => o.text),
+    correctIndex: Math.max(
+      0,
+      opts.findIndex((o) => o.id === q.correctChoiceId)
+    ),
+  };
+}
+
 function pickBattleQuestions(scope: BattleScope, count = 8): string[] {
   const pool = QUESTIONS.filter((q) => {
-    if (scope === 'ch3') return q.chapter === 3;
-    if (scope === 'ch4') return q.chapter === 4;
+    if (!q.speedBattle) return false;
+    if (q.type !== 'single_choice' && q.type !== 'true_false') return false;
+    if (scope === 'ch3') return q.chapterNum === 3;
+    if (scope === 'ch4') return q.chapterNum === 4;
     return true;
   });
   const copy = [...pool];
@@ -59,18 +81,15 @@ export function BattleView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loadingAction, setLoadingAction] = useState<'create' | 'join' | null>(null);
 
-  // Active room state (Firebase or CPU)
   const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
   const [myUid, setMyUid] = useState<string>('');
   const [room, setRoom] = useState<BattleRoom | null>(null);
   const [isCpuMatch, setIsCpuMatch] = useState(false);
 
-  // Timer tick
   const [nowMs, setNowMs] = useState(Date.now());
   const [copiedCode, setCopiedCode] = useState(false);
   const cpuTimerRef = useRef<number | null>(null);
 
-  // Subscribe to Firestore room when activeRoomCode is set (non-CPU)
   useEffect(() => {
     if (!activeRoomCode || isCpuMatch) return;
     const unsub = subscribeBattleRoom(
@@ -85,7 +104,6 @@ export function BattleView({
     return () => unsub();
   }, [activeRoomCode, isCpuMatch]);
 
-  // Countdown tick while playing
   useEffect(() => {
     if (!room || room.status !== 'playing') return;
     const id = window.setInterval(() => {
@@ -94,7 +112,6 @@ export function BattleView({
     return () => window.clearInterval(id);
   }, [room?.status, room?.currentQuestionIndex]);
 
-  // Auto-advance when timer expires (Host or CPU match)
   useEffect(() => {
     if (!room || room.status !== 'playing') return;
     const elapsed = nowMs - room.questionStartedAt;
@@ -121,7 +138,6 @@ export function BattleView({
     }
   }, [nowMs, room, isCpuMatch, myUid, activeRoomCode]);
 
-  // Simulate CPU answer in CPU match
   useEffect(() => {
     if (!isCpuMatch || !room || room.status !== 'playing') return;
     const qIdx = room.currentQuestionIndex;
@@ -133,12 +149,13 @@ export function BattleView({
     const qObj = QUESTIONS.find((q) => q.id === qId);
     if (!qObj) return;
 
+    const { choices, correctIndex } = getBattleChoices(qObj);
     const delay = 2400 + Math.floor(Math.random() * 4200);
     cpuTimerRef.current = window.setTimeout(() => {
       const cpuCorrect = Math.random() < 0.72;
       const choiceIndex = cpuCorrect
-        ? qObj.answerIndex
-        : ((qObj.answerIndex + 1) % 4);
+        ? correctIndex
+        : (correctIndex + 1) % choices.length;
       const remaining = Math.max(0, QUESTION_TIME_MS - delay);
       const pts = cpuCorrect ? 100 + Math.round((remaining / QUESTION_TIME_MS) * 50) : 0;
 
@@ -280,9 +297,10 @@ export function BattleView({
     const qObj = questionMap.get(room.questionIds[qIdx]);
     if (!qObj) return;
 
+    const { correctIndex } = getBattleChoices(qObj);
     const elapsedMs = Math.max(0, Date.now() - room.questionStartedAt);
     const remainingMs = Math.max(0, QUESTION_TIME_MS - elapsedMs);
-    const isCorrect = choiceIndex === qObj.answerIndex;
+    const isCorrect = choiceIndex === correctIndex;
     const points = isCorrect ? 100 + Math.round((remainingMs / QUESTION_TIME_MS) * 50) : 0;
 
     if (isCpuMatch) {
@@ -300,7 +318,7 @@ export function BattleView({
             [qKey]: { choiceIndex, isCorrect, points, elapsedMs },
           },
         };
-        const nextPlayers = { ...prev.players, [myUid]: nextMe };
+        const nextPlayers: Record<string, BattlePlayer> = { ...prev.players, [myUid]: nextMe };
         const cpuDone = Boolean(nextPlayers['cpu_bot']?.answers[qKey]);
         const isLast = qIdx + 1 >= prev.questionIds.length;
         return {
@@ -342,7 +360,6 @@ export function BattleView({
     }
   };
 
-  // === 1. Waiting Room ===
   if (room && room.status === 'waiting') {
     return (
       <div className="quiz-container">
@@ -377,7 +394,6 @@ export function BattleView({
     );
   }
 
-  // === 2. Playing or Finished ===
   if (room) {
     const playerList = Object.values(room.players);
     const me = room.players[myUid] ?? playerList[0];
@@ -478,6 +494,10 @@ export function BattleView({
     const remainingSec = Math.max(0, Math.ceil((QUESTION_TIME_MS - elapsedMs) / 1000));
     const timerPercent = Math.max(0, Math.min(100, ((QUESTION_TIME_MS - elapsedMs) / QUESTION_TIME_MS) * 100));
 
+    const { choices, correctIndex } = qObj
+      ? getBattleChoices(qObj)
+      : { choices: [], correctIndex: 0 };
+
     return (
       <div className="quiz-container">
         <div
@@ -533,21 +553,21 @@ export function BattleView({
         {qObj && (
           <div className="quiz-question-card">
             <div className="quiz-meta">
-              <span className={`chapter-badge ${qObj.chapter === 4 ? 'ch4' : ''}`}>
-                第{qObj.chapter}章・{UNITS.find((u) => u.id === qObj.unit)?.title}
+              <span className={`chapter-badge ${qObj.chapterNum === 4 ? 'ch4' : ''}`}>
+                第{qObj.chapterNum}章・{UNITS.find((u) => u.id === qObj.unitId)?.title}
               </span>
               <span style={{ fontSize: '0.78rem', color: 'var(--text-subtle)', fontWeight: 600 }}>
                 スピードボーナス最大 +50pt
               </span>
             </div>
 
-            <h2 className="quiz-q-text">{qObj.question}</h2>
+            <h2 className="quiz-q-text">{qObj.prompt}</h2>
 
             <div className="choices-list">
-              {qObj.choices.map((choice, idx) => {
+              {choices.map((choice, idx) => {
                 let cls = 'choice-btn';
                 if (myAnswer) {
-                  if (idx === qObj.answerIndex) cls += ' correct';
+                  if (idx === correctIndex) cls += ' correct';
                   else if (idx === myAnswer.choiceIndex) cls += ' wrong';
                 }
                 return (
@@ -595,7 +615,6 @@ export function BattleView({
     );
   }
 
-  // === 3. Battle Lobby ===
   return (
     <div style={{ maxWidth: 880, margin: '0 auto' }}>
       <div className="card" style={{ marginBottom: '1rem' }}>
@@ -620,10 +639,10 @@ export function BattleView({
               }}
             >
               <Swords size={22} color="var(--primary)" />
-              リアルタイム対戦ロビー
+              リアルタイム早押し対戦ロビー
             </h2>
             <p style={{ margin: 0, fontSize: '0.88rem', color: 'var(--text-muted)' }}>
-              同じ問題8問に同時挑戦！正確さと回答スピードでポイントを競おう。
+              早押し対応問題（4択・○×）から8問出題！正確さと回答スピードでポイントを競おう。
             </p>
           </div>
 
@@ -685,9 +704,9 @@ export function BattleView({
         <div
           style={{
             display: 'flex',
-            alignItems: 'center',
+            alignItems: 'flex-start',
             gap: '0.5rem',
-            padding: '0.8rem 1rem',
+            padding: '0.85rem 1rem',
             borderRadius: 'var(--radius-md)',
             background: 'var(--danger-soft)',
             color: '#991b1b',
@@ -696,13 +715,26 @@ export function BattleView({
             marginBottom: '1rem',
           }}
         >
-          <AlertCircle size={18} />
-          <span>{errorMsg}</span>
+          <AlertCircle size={18} style={{ flexShrink: 0, marginTop: 2 }} />
+          <div>
+            <div>{errorMsg}</div>
+            {errorMsg.includes('権限') && (
+              <div style={{ marginTop: '0.4rem' }}>
+                <a
+                  href="https://console.firebase.google.com/project/hoken-quiz-b4149/database/hoken-quiz-b4149-default-rtdb/rules"
+                  target="_blank"
+                  rel="noreferrer"
+                  style={{ color: '#991b1b', textDecoration: 'underline', fontWeight: 800 }}
+                >
+                  Firebase Console のルール設定画面を開く →
+                </a>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       <div className="battle-lobby-grid">
-        {/* Online Firebase Battle */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontWeight: 800 }}>
@@ -733,7 +765,7 @@ export function BattleView({
               }}
             >
               <p style={{ margin: '0 0 0.75rem', color: 'var(--text-muted)' }}>
-                友だちとオンライン対戦するには、Firebase（無料）の接続設定を貼り付けてください。
+                友だちとオンライン対戦するには、Firebase の接続設定を貼り付けてください。
               </p>
               <button
                 type="button"
@@ -793,7 +825,6 @@ export function BattleView({
           )}
         </div>
 
-        {/* Offline CPU Battle */}
         <div className="card" style={{ display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: '1rem' }}>
           <div>
             <div
@@ -809,7 +840,7 @@ export function BattleView({
               <span>CPU対戦（設定不要・すぐ遊べる）</span>
             </div>
             <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--text-muted)' }}>
-              Firebase設定前でも、AI対戦相手（保健ロボ）と1対1のスピード勝負をすぐに体験できます。定期テスト前の腕試しに！
+              AI対戦相手（保健ロボ）と1対1のスピード勝負をすぐに体験できます。定期テスト前の腕試しに！
             </p>
           </div>
           <button

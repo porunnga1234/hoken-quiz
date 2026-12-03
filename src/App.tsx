@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Bookmark, Play, RotateCcw, Sparkles, Swords } from 'lucide-react';
+import { Bookmark, Play, RotateCcw, Sparkles, Swords, Target } from 'lucide-react';
 import { BattleView } from './components/BattleView';
 import { FirebaseModal } from './components/FirebaseModal';
 import { FlashcardView } from './components/FlashcardView';
 import { Header, type AppTab } from './components/Header';
 import { SoloQuizView } from './components/SoloQuizView';
-import { QUESTIONS, UNITS } from './data/questions';
+import { DECK, DRILL_TAGS, QUESTIONS, UNITS } from './data/questions';
 import { isFirebaseConfigured } from './services/firebaseService';
 import {
   loadProgress,
@@ -13,7 +13,7 @@ import {
   toggleQuestionBookmark,
   updateNickname,
 } from './services/progressService';
-import type { QuizQuestion, UnitId, UserProgressStore } from './types/quiz';
+import type { QuizQuestion, UserProgressStore } from './types/quiz';
 
 function shuffleArray<T>(items: T[]): T[] {
   const copy = [...items];
@@ -39,7 +39,6 @@ export function App() {
   );
   const [showFirebaseModal, setShowFirebaseModal] = useState(false);
 
-  // Active solo quiz session
   const [quizSession, setQuizSession] = useState<{
     title: string;
     questions: QuizQuestion[];
@@ -65,7 +64,7 @@ export function App() {
 
   const startRandomQuiz = (count = 10, chapter?: 3 | 4) => {
     const pool = chapter
-      ? QUESTIONS.filter((q) => q.chapter === chapter)
+      ? QUESTIONS.filter((q) => q.chapterNum === chapter)
       : QUESTIONS;
     const picked = shuffleArray(pool).slice(0, Math.min(count, pool.length));
     const title = chapter
@@ -74,11 +73,19 @@ export function App() {
     setQuizSession({ title, questions: picked });
   };
 
-  const startUnitQuiz = (unitId: UnitId) => {
+  const startUnitQuiz = (unitId: string) => {
     const unit = UNITS.find((u) => u.id === unitId);
-    const pool = QUESTIONS.filter((q) => q.unit === unitId);
+    const pool = QUESTIONS.filter((q) => q.unitId === unitId);
     setQuizSession({
       title: unit ? unit.title : '単元テスト',
+      questions: pool,
+    });
+  };
+
+  const startDrillQuiz = (tag: string, label: string) => {
+    const pool = QUESTIONS.filter((q) => q.tags.includes(tag));
+    setQuizSession({
+      title: label,
       questions: shuffleArray(pool),
     });
   };
@@ -134,11 +141,8 @@ export function App() {
           <>
             <section className="hero-banner">
               <div style={{ maxWidth: 560 }}>
-                <h1 className="hero-title">高校保健 定期テスト対策</h1>
-                <p className="hero-desc">
-                  第3章（生涯を通じる健康）・第4章（社会生活と健康）の全{QUESTIONS.length}
-                  問を収録。単元別演習・暗記カード・Firebaseリアルタイム対戦で効率よく仕上げよう。
-                </p>
+                <h1 className="hero-title">{DECK.title}</h1>
+                <p className="hero-desc">{DECK.description}</p>
               </div>
               <div className="hero-actions">
                 <button
@@ -201,9 +205,39 @@ export function App() {
               </div>
             </section>
 
+            {/* 3大特訓メニュー */}
+            <section style={{ marginBottom: '1.75rem' }}>
+              <div className="section-header">
+                <h2 className="section-title">
+                  <Target size={18} color="var(--primary)" />
+                  <span>3大テーマ別特訓</span>
+                </h2>
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.65rem' }}>
+                {DRILL_TAGS.map((drill) => {
+                  const count = QUESTIONS.filter((q) =>
+                    q.tags.includes(drill.tag)
+                  ).length;
+                  return (
+                    <button
+                      key={drill.tag}
+                      type="button"
+                      className="btn btn-outline"
+                      onClick={() => startDrillQuiz(drill.tag, drill.label)}
+                    >
+                      <Play size={14} />
+                      <span>
+                        {drill.label}（{count}問）
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
             {[3, 4].map((chapterNum) => {
               const ch = chapterNum as 3 | 4;
-              const chapterUnits = UNITS.filter((u) => u.chapter === ch);
+              const chapterUnits = UNITS.filter((u) => u.chapterNum === ch);
               return (
                 <section key={ch}>
                   <div className="section-header">
@@ -212,7 +246,9 @@ export function App() {
                         第{ch}章
                       </span>
                       <span>
-                        {ch === 3 ? '生涯を通じる健康' : '社会生活と健康'}
+                        {ch === 3
+                          ? '生涯を通じる健康'
+                          : '健康を支える環境づくり'}
                       </span>
                     </h2>
                     <button
@@ -227,7 +263,7 @@ export function App() {
 
                   <div className="unit-grid">
                     {chapterUnits.map((unit) => {
-                      const unitQs = QUESTIONS.filter((q) => q.unit === unit.id);
+                      const unitQs = QUESTIONS.filter((q) => q.unitId === unit.id);
                       const cleared = unitQs.filter(
                         (q) => (progress.statsByQuestion[q.id]?.correct ?? 0) > 0
                       ).length;
@@ -240,7 +276,7 @@ export function App() {
                         <div key={unit.id} className="unit-card">
                           <div>
                             <h3 className="unit-title">{unit.title}</h3>
-                            <p className="unit-sub">{unit.subtitle}</p>
+                            <p className="unit-sub">{unit.pages}</p>
                           </div>
 
                           <div>

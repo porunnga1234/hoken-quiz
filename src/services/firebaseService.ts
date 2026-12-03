@@ -18,6 +18,34 @@ const CLIENT_UID_STORAGE_KEY = 'hoken_quiz_client_uid_v1';
 let appInstance: FirebaseApp | null = null;
 let dbInstance: Database | null = null;
 
+function withTimeout<T>(promise: Promise<T>, ms = 8000, label = 'Firebase通信'): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new Error(`${label}がタイムアウトしました。ネットワーク接続またはRealtime DatabaseのURL・ルールを確認してください。`));
+    }, ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function formatFirebaseError(err: unknown): Error {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (msg.toLowerCase().includes('permission_denied') || msg.toLowerCase().includes('permission denied')) {
+    return new Error(
+      'Firebase Realtime Database の権限が拒否されました。Firebase Console → Realtime Database →「ルール」で ".read": true, ".write": true に変更して「公開」を押してください。'
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
 export function getOrCreateClientUid(): string {
   try {
     const existing = localStorage.getItem(CLIENT_UID_STORAGE_KEY);
@@ -234,41 +262,45 @@ export async function createBattleRoom(params: {
   playerName: string;
 }): Promise<{ roomCode: string; uid: string }> {
   const db = ensureDatabase();
-  const uid = await resolvePlayerUid();
+  const uid = await withTimeout(resolvePlayerUid(), 6000, '認証');
 
-  for (let attempt = 0; attempt < 5; attempt++) {
-    const roomCode = generateRoomCode();
-    const roomRef = ref(db, `battle_rooms/${roomCode}`);
-    const snap = await get(roomRef);
-    if (snap.exists()) continue;
+  try {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const roomCode = generateRoomCode();
+      const roomRef = ref(db, `battle_rooms/${roomCode}`);
+      const snap = await withTimeout(get(roomRef), 8000, 'ルーム確認');
+      if (snap.exists()) continue;
 
-    const now = Date.now();
-    const room: BattleRoom = {
-      roomCode,
-      status: 'waiting',
-      scope: params.scope,
-      questionIds: params.questionIds,
-      currentQuestionIndex: 0,
-      questionStartedAt: now,
-      hostUid: uid,
-      guestUid: null,
-      players: {
-        [uid]: {
-          uid,
-          name: params.playerName.trim() || 'ホスト',
-          score: 0,
-          correctCount: 0,
-          answeredUpTo: -1,
-          answers: {},
-          connectedAt: now,
+      const now = Date.now();
+      const room: BattleRoom = {
+        roomCode,
+        status: 'waiting',
+        scope: params.scope,
+        questionIds: params.questionIds,
+        currentQuestionIndex: 0,
+        questionStartedAt: now,
+        hostUid: uid,
+        guestUid: null,
+        players: {
+          [uid]: {
+            uid,
+            name: params.playerName.trim() || 'ホスト',
+            score: 0,
+            correctCount: 0,
+            answeredUpTo: -1,
+            answers: {},
+            connectedAt: now,
+          },
         },
-      },
-      createdAt: now,
-      updatedAt: now,
-    };
+        createdAt: now,
+        updatedAt: now,
+      };
 
-    await set(roomRef, room);
-    return { roomCode, uid };
+      await withTimeout(set(roomRef, room), 8000, 'ルーム作成');
+      return { roomCode, uid };
+    }
+  } catch (err) {
+    throw formatFirebaseError(err);
   }
 
   throw new Error('ルームコードの作成に失敗しました。もう一度お試しください。');

@@ -9,7 +9,7 @@ export const STATIC_FIREBASE_CONFIG: FirebaseWebConfig = {
     : 'hoken-quiz-b4149.firebaseapp.com',
   databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL
     ? String(import.meta.env.VITE_FIREBASE_DATABASE_URL)
-    : 'https://hoken-quiz-b4149-default-rtdb.firebaseio.com',
+    : 'https://hoken-quiz-b4149-default-rtdb.asia-southeast1.firebasedatabase.app',
   projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID
     ? String(import.meta.env.VITE_FIREBASE_PROJECT_ID)
     : 'hoken-quiz-b4149',
