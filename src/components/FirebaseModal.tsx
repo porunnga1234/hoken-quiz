@@ -13,14 +13,15 @@ interface FirebaseModalProps {
   onConfigUpdated: () => void;
 }
 
-const FIRESTORE_RULES_SNIPPET = `rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /battle_rooms/{roomCode} {
-      allow read, write: if true;
-    }
-    match /battle_healthcheck/{docId} {
-      allow read, write: if true;
+const RTDB_RULES_SNIPPET = `{
+  "rules": {
+    "battle_rooms": {
+      ".read": true,
+      ".write": true
+    },
+    "battle_healthcheck": {
+      ".read": true,
+      ".write": true
     }
   }
 }`;
@@ -64,7 +65,7 @@ export function FirebaseModal({ onClose, onConfigUpdated }: FirebaseModalProps) 
 
   const handleCopyRules = async () => {
     try {
-      await navigator.clipboard.writeText(FIRESTORE_RULES_SNIPPET);
+      await navigator.clipboard.writeText(RTDB_RULES_SNIPPET);
       setCopiedRules(true);
       setTimeout(() => setCopiedRules(false), 2000);
     } catch {
@@ -229,10 +230,10 @@ export function FirebaseModal({ onClose, onConfigUpdated }: FirebaseModalProps) 
 
         <details style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
           <summary style={{ cursor: 'pointer', fontWeight: 700, marginBottom: '0.4rem' }}>
-            Firestore ルール（テスト期間終了後の設定例）
+            Realtime Database ルール設定例
           </summary>
           <div style={{ position: 'relative' }}>
-            <pre className="code-block">{FIRESTORE_RULES_SNIPPET}</pre>
+            <pre className="code-block">{RTDB_RULES_SNIPPET}</pre>
             <button
               type="button"
               className="btn btn-outline btn-sm"

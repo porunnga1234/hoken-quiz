@@ -1,23 +1,22 @@
 import { getApps, initializeApp, deleteApp, type FirebaseApp } from 'firebase/app';
 import { getAuth, signInAnonymously } from 'firebase/auth';
 import {
-  doc,
-  getDoc,
-  getFirestore,
-  onSnapshot,
+  get,
+  getDatabase,
+  onValue,
+  ref,
   runTransaction,
-  setDoc,
-  type Firestore,
-  type Unsubscribe,
-} from 'firebase/firestore';
+  set,
+  type Database,
+} from 'firebase/database';
 import { STATIC_FIREBASE_CONFIG } from '../config/firebaseConfig';
-import type { BattleRoom, BattleScope, FirebaseWebConfig, RoomStatus } from '../types/battle';
+import type { BattlePlayer, BattleRoom, BattleScope, FirebaseWebConfig, RoomStatus } from '../types/battle';
 
 const FB_CONFIG_STORAGE_KEY = 'hoken_quiz_firebase_config_v1';
 const CLIENT_UID_STORAGE_KEY = 'hoken_quiz_client_uid_v1';
 
 let appInstance: FirebaseApp | null = null;
-let firestoreInstance: Firestore | null = null;
+let dbInstance: Database | null = null;
 
 export function getOrCreateClientUid(): string {
   try {
@@ -31,17 +30,12 @@ export function getOrCreateClientUid(): string {
   }
 }
 
-/**
- * Parses either strict JSON or a JS snippet copied from Firebase Console:
- * e.g. `const firebaseConfig = { apiKey: "...", projectId: "...", ... };`
- */
 export function parseFirebaseConfigInput(raw: string): FirebaseWebConfig {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new Error('設定内容が空です。');
   }
 
-  // Extract object literal between first { and last }
   const firstBrace = trimmed.indexOf('{');
   const lastBrace = trimmed.lastIndexOf('}');
   if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
@@ -49,8 +43,6 @@ export function parseFirebaseConfigInput(raw: string): FirebaseWebConfig {
   }
 
   const objSlice = trimmed.slice(firstBrace, lastBrace + 1);
-
-  // Convert JS object keys / single quotes / trailing commas into valid JSON
   const jsonNormalized = objSlice
     .replace(/\/\/.*$/gm, '')
     .replace(/\/\*[\s\S]*?\*\//g, '')
@@ -72,24 +64,35 @@ export function parseFirebaseConfigInput(raw: string): FirebaseWebConfig {
   return {
     apiKey: String(parsed.apiKey),
     authDomain: String(parsed.authDomain ?? `${parsed.projectId}.firebaseapp.com`),
+    databaseURL: parsed.databaseURL
+      ? String(parsed.databaseURL)
+      : `https://${parsed.projectId}-default-rtdb.firebaseio.com`,
     projectId: String(parsed.projectId),
     storageBucket: parsed.storageBucket ? String(parsed.storageBucket) : undefined,
     messagingSenderId: parsed.messagingSenderId ? String(parsed.messagingSenderId) : undefined,
     appId: String(parsed.appId ?? ''),
+    measurementId: parsed.measurementId ? String(parsed.measurementId) : undefined,
   };
 }
 
 export function getSavedFirebaseConfig(): FirebaseWebConfig | null {
-  if (STATIC_FIREBASE_CONFIG) return STATIC_FIREBASE_CONFIG;
   try {
     const raw = localStorage.getItem(FB_CONFIG_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<FirebaseWebConfig>;
-    if (!parsed.apiKey || !parsed.projectId) return null;
-    return parsed as FirebaseWebConfig;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<FirebaseWebConfig>;
+      if (parsed.apiKey && parsed.projectId) {
+        return {
+          ...(parsed as FirebaseWebConfig),
+          databaseURL:
+            parsed.databaseURL ??
+            `https://${parsed.projectId}-default-rtdb.firebaseio.com`,
+        };
+      }
+    }
   } catch {
-    return null;
+    // fallback to static config
   }
+  return STATIC_FIREBASE_CONFIG ?? null;
 }
 
 export async function saveFirebaseConfig(config: FirebaseWebConfig): Promise<void> {
@@ -103,7 +106,7 @@ export async function clearFirebaseConfig(): Promise<void> {
 }
 
 async function resetFirebaseInstances(): Promise<void> {
-  firestoreInstance = null;
+  dbInstance = null;
   if (appInstance) {
     try {
       await deleteApp(appInstance);
@@ -126,22 +129,22 @@ export function isFirebaseConfigured(): boolean {
   return getSavedFirebaseConfig() !== null;
 }
 
-function ensureFirestore(): Firestore {
-  if (firestoreInstance) return firestoreInstance;
+function ensureDatabase(): Database {
+  if (dbInstance) return dbInstance;
   const config = getSavedFirebaseConfig();
   if (!config) {
     throw new Error('Firebaseが未設定です。「Firebase設定」から接続情報を登録してください。');
   }
   const existing = getApps();
   appInstance = existing.length > 0 ? existing[0] : initializeApp(config);
-  firestoreInstance = getFirestore(appInstance);
-  return firestoreInstance;
+  dbInstance = getDatabase(appInstance, config.databaseURL);
+  return dbInstance;
 }
 
 export async function resolvePlayerUid(): Promise<string> {
   const config = getSavedFirebaseConfig();
   if (!config) return getOrCreateClientUid();
-  ensureFirestore();
+  ensureDatabase();
   try {
     if (appInstance) {
       const auth = getAuth(appInstance);
@@ -150,26 +153,61 @@ export async function resolvePlayerUid(): Promise<string> {
       return cred.user.uid;
     }
   } catch {
-    // Anonymous auth might not be enabled in Firebase Console; fallback to stable local UID
+    // Anonymous auth might not be enabled; fallback to stable local UID
   }
   return getOrCreateClientUid();
 }
 
-export async function testFirebaseConnection(): Promise<{ ok: boolean; projectId: string; message: string }> {
+function normalizeRoom(raw: unknown): BattleRoom | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<BattleRoom>;
+  const rawPlayers = (r.players ?? {}) as Record<string, Partial<BattlePlayer>>;
+  const players: Record<string, BattlePlayer> = {};
+  for (const [uid, p] of Object.entries(rawPlayers)) {
+    players[uid] = {
+      uid: p.uid ?? uid,
+      name: p.name ?? 'プレイヤー',
+      score: p.score ?? 0,
+      correctCount: p.correctCount ?? 0,
+      answeredUpTo: p.answeredUpTo ?? -1,
+      answers: p.answers ?? {},
+      connectedAt: p.connectedAt ?? Date.now(),
+    };
+  }
+  return {
+    roomCode: r.roomCode ?? '',
+    status: r.status ?? 'waiting',
+    scope: r.scope ?? 'all',
+    questionIds: Array.isArray(r.questionIds) ? r.questionIds : [],
+    currentQuestionIndex: r.currentQuestionIndex ?? 0,
+    questionStartedAt: r.questionStartedAt ?? Date.now(),
+    hostUid: r.hostUid ?? '',
+    guestUid: r.guestUid ?? null,
+    players,
+    createdAt: r.createdAt ?? Date.now(),
+    updatedAt: r.updatedAt ?? Date.now(),
+  };
+}
+
+export async function testFirebaseConnection(): Promise<{
+  ok: boolean;
+  projectId: string;
+  message: string;
+}> {
   const config = getSavedFirebaseConfig();
   if (!config) {
     return { ok: false, projectId: '', message: 'Firebase設定が保存されていません。' };
   }
   try {
-    const db = ensureFirestore();
+    const db = ensureDatabase();
     const uid = await resolvePlayerUid();
-    const healthRef = doc(db, 'battle_healthcheck', uid);
-    await setDoc(healthRef, { checkedAt: Date.now() }, { merge: true });
-    await getDoc(healthRef);
+    const healthRef = ref(db, `battle_healthcheck/${uid}`);
+    await set(healthRef, { checkedAt: Date.now() });
+    await get(healthRef);
     return {
       ok: true,
       projectId: config.projectId,
-      message: `Firestore (${config.projectId}) への読み書き接続に成功しました！`,
+      message: `Realtime Database (${config.projectId}) への読み書き接続に成功しました！`,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -195,13 +233,13 @@ export async function createBattleRoom(params: {
   questionIds: string[];
   playerName: string;
 }): Promise<{ roomCode: string; uid: string }> {
-  const db = ensureFirestore();
+  const db = ensureDatabase();
   const uid = await resolvePlayerUid();
 
   for (let attempt = 0; attempt < 5; attempt++) {
     const roomCode = generateRoomCode();
-    const roomRef = doc(db, 'battle_rooms', roomCode);
-    const snap = await getDoc(roomRef);
+    const roomRef = ref(db, `battle_rooms/${roomCode}`);
+    const snap = await get(roomRef);
     if (snap.exists()) continue;
 
     const now = Date.now();
@@ -229,7 +267,7 @@ export async function createBattleRoom(params: {
       updatedAt: now,
     };
 
-    await setDoc(roomRef, room);
+    await set(roomRef, room);
     return { roomCode, uid };
   }
 
@@ -240,54 +278,59 @@ export async function joinBattleRoom(params: {
   roomCode: string;
   playerName: string;
 }): Promise<{ roomCode: string; uid: string }> {
-  const db = ensureFirestore();
+  const db = ensureDatabase();
   const uid = await resolvePlayerUid();
   const normalizedCode = params.roomCode.trim().toUpperCase();
   if (!normalizedCode) {
     throw new Error('ルームコードを入力してください。');
   }
 
-  const roomRef = doc(db, 'battle_rooms', normalizedCode);
+  const roomRef = ref(db, `battle_rooms/${normalizedCode}`);
+  const existingSnap = await get(roomRef);
+  if (!existingSnap.exists()) {
+    throw new Error(`ルーム「${normalizedCode}」が見つかりません。`);
+  }
 
-  await runTransaction(db, async (tx) => {
-    const snap = await tx.get(roomRef);
-    if (!snap.exists()) {
-      throw new Error(`ルーム「${normalizedCode}」が見つかりません。`);
+  let joinError: string | null = null;
+  await runTransaction(roomRef, (currentRaw) => {
+    const room = normalizeRoom(currentRaw);
+    if (!room) {
+      joinError = `ルーム「${normalizedCode}」が見つかりません。`;
+      return currentRaw;
     }
-    const room = snap.data() as BattleRoom;
-
     if (room.players[uid]) {
-      // Re-joining same room
-      return;
+      return room;
     }
-
     if (room.status !== 'waiting' || room.guestUid) {
-      throw new Error('このルームはすでに対戦中または満員です。');
+      joinError = 'このルームはすでに対戦中または満員です。';
+      return currentRaw;
     }
-
     const now = Date.now();
-    const updatedPlayers = {
-      ...room.players,
-      [uid]: {
-        uid,
-        name: params.playerName.trim() || 'チャレンジャー',
-        score: 0,
-        correctCount: 0,
-        answeredUpTo: -1,
-        answers: {},
-        connectedAt: now,
-      },
-    };
-
-    tx.update(roomRef, {
+    return {
+      ...room,
       guestUid: uid,
-      status: 'playing',
+      status: 'playing' as RoomStatus,
       currentQuestionIndex: 0,
       questionStartedAt: now,
-      players: updatedPlayers,
       updatedAt: now,
-    });
+      players: {
+        ...room.players,
+        [uid]: {
+          uid,
+          name: params.playerName.trim() || 'チャレンジャー',
+          score: 0,
+          correctCount: 0,
+          answeredUpTo: -1,
+          answers: {},
+          connectedAt: now,
+        },
+      },
+    };
   });
+
+  if (joinError) {
+    throw new Error(joinError);
+  }
 
   return { roomCode: normalizedCode, uid };
 }
@@ -296,17 +339,17 @@ export function subscribeBattleRoom(
   roomCode: string,
   onUpdate: (room: BattleRoom | null) => void,
   onError: (err: Error) => void
-): Unsubscribe {
-  const db = ensureFirestore();
-  const roomRef = doc(db, 'battle_rooms', roomCode);
-  return onSnapshot(
+): () => void {
+  const db = ensureDatabase();
+  const roomRef = ref(db, `battle_rooms/${roomCode}`);
+  return onValue(
     roomRef,
     (snap) => {
       if (!snap.exists()) {
         onUpdate(null);
         return;
       }
-      onUpdate(snap.data() as BattleRoom);
+      onUpdate(normalizeRoom(snap.val()));
     },
     (err) => {
       onError(err);
@@ -323,25 +366,20 @@ export async function submitBattleAnswer(params: {
   points: number;
   elapsedMs: number;
 }): Promise<void> {
-  const db = ensureFirestore();
-  const roomRef = doc(db, 'battle_rooms', params.roomCode);
+  const db = ensureDatabase();
+  const roomRef = ref(db, `battle_rooms/${params.roomCode}`);
 
-  await runTransaction(db, async (tx) => {
-    const snap = await tx.get(roomRef);
-    if (!snap.exists()) return;
-    const room = snap.data() as BattleRoom;
-    if (room.status !== 'playing') return;
+  await runTransaction(roomRef, (currentRaw) => {
+    const room = normalizeRoom(currentRaw);
+    if (!room || room.status !== 'playing') return currentRaw;
 
     const me = room.players[params.uid];
-    if (!me) return;
+    if (!me) return currentRaw;
 
     const qKey = String(params.questionIndex);
-    if (me.answers[qKey]) {
-      // Already answered this question
-      return;
-    }
+    if (me.answers[qKey]) return currentRaw;
 
-    const updatedMe = {
+    const updatedMe: BattlePlayer = {
       ...me,
       score: me.score + params.points,
       correctCount: me.correctCount + (params.isCorrect ? 1 : 0),
@@ -357,7 +395,7 @@ export async function submitBattleAnswer(params: {
       },
     };
 
-    const updatedPlayers = {
+    const updatedPlayers: Record<string, BattlePlayer> = {
       ...room.players,
       [params.uid]: updatedMe,
     };
@@ -381,13 +419,14 @@ export async function submitBattleAnswer(params: {
       }
     }
 
-    tx.update(roomRef, {
+    return {
+      ...room,
       players: updatedPlayers,
       status: nextStatus,
       currentQuestionIndex: nextIndex,
       questionStartedAt: nextStartedAt,
       updatedAt: now,
-    });
+    };
   });
 }
 
@@ -395,23 +434,22 @@ export async function forceAdvanceBattleQuestion(params: {
   roomCode: string;
   questionIndex: number;
 }): Promise<void> {
-  const db = ensureFirestore();
-  const roomRef = doc(db, 'battle_rooms', params.roomCode);
+  const db = ensureDatabase();
+  const roomRef = ref(db, `battle_rooms/${params.roomCode}`);
 
-  await runTransaction(db, async (tx) => {
-    const snap = await tx.get(roomRef);
-    if (!snap.exists()) return;
-    const room = snap.data() as BattleRoom;
-    if (room.status !== 'playing') return;
-    if (room.currentQuestionIndex !== params.questionIndex) return;
+  await runTransaction(roomRef, (currentRaw) => {
+    const room = normalizeRoom(currentRaw);
+    if (!room || room.status !== 'playing') return currentRaw;
+    if (room.currentQuestionIndex !== params.questionIndex) return currentRaw;
 
     const now = Date.now();
     const isLast = params.questionIndex + 1 >= room.questionIds.length;
-    tx.update(roomRef, {
-      status: isLast ? 'finished' : 'playing',
+    return {
+      ...room,
+      status: (isLast ? 'finished' : 'playing') as RoomStatus,
       currentQuestionIndex: isLast ? params.questionIndex : params.questionIndex + 1,
       questionStartedAt: now,
       updatedAt: now,
-    });
+    };
   });
 }

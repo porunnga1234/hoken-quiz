@@ -1,21 +1,28 @@
 import type { FirebaseWebConfig } from '../types/battle';
 
-/**
- * 【任意】リポジトリに直接Firebase設定を埋め込みたい場合はここに記入してください。
- * アプリ画面右上の「Firebase設定」からブラウザ上で貼り付けて保存することも可能です。
- */
-export const STATIC_FIREBASE_CONFIG: FirebaseWebConfig | null =
-  import.meta.env.VITE_FIREBASE_API_KEY && import.meta.env.VITE_FIREBASE_PROJECT_ID
-    ? {
-        apiKey: String(import.meta.env.VITE_FIREBASE_API_KEY),
-        authDomain: String(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN ?? ''),
-        projectId: String(import.meta.env.VITE_FIREBASE_PROJECT_ID),
-        storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET
-          ? String(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET)
-          : undefined,
-        messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID
-          ? String(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID)
-          : undefined,
-        appId: String(import.meta.env.VITE_FIREBASE_APP_ID ?? ''),
-      }
-    : null;
+export const STATIC_FIREBASE_CONFIG: FirebaseWebConfig = {
+  apiKey: import.meta.env.VITE_FIREBASE_API_KEY
+    ? String(import.meta.env.VITE_FIREBASE_API_KEY)
+    : 'AIzaSyB3CzIvxpAKARPNdnyBok8RjBsf8uIMy5g',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN
+    ? String(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN)
+    : 'hoken-quiz-b4149.firebaseapp.com',
+  databaseURL: import.meta.env.VITE_FIREBASE_DATABASE_URL
+    ? String(import.meta.env.VITE_FIREBASE_DATABASE_URL)
+    : 'https://hoken-quiz-b4149-default-rtdb.firebaseio.com',
+  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID
+    ? String(import.meta.env.VITE_FIREBASE_PROJECT_ID)
+    : 'hoken-quiz-b4149',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET
+    ? String(import.meta.env.VITE_FIREBASE_STORAGE_BUCKET)
+    : 'hoken-quiz-b4149.firebasestorage.app',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID
+    ? String(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID)
+    : '14930041687',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID
+    ? String(import.meta.env.VITE_FIREBASE_APP_ID)
+    : '1:14930041687:web:4bc81939ebd51e6548bc12',
+  measurementId: import.meta.env.VITE_FIREBASE_MEASUREMENT_ID
+    ? String(import.meta.env.VITE_FIREBASE_MEASUREMENT_ID)
+    : 'G-JL7NW7DR1C',
+};
